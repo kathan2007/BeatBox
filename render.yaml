@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: beatbox-server
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build -w shared && npm run build -w server
+    startCommand: npm run start -w server
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 5000
+      - key: MONGODB_URI
+        sync: false
+      - key: CLIENT_ORIGIN
+        sync: false
+      - key: JWT_ACCESS_SECRET
+        generateValue: true
+      - key: JWT_REFRESH_SECRET
+        generateValue: true
+      - key: YOUTUBE_API_KEY
+        sync: false
+      - key: YT_DAILY_QUOTA_BUDGET
+        value: "9000"
+      - key: ADMIN_TOKEN
+        generateValue: true
