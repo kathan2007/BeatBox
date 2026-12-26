@@ -13,17 +13,17 @@ let activePool: DbClient | null = null;
 let dbConnected = false;
 
 export function getPool(): DbClient {
-  if (!activePool) {
-    const env = getEnv();
-    const isLocal =
-      env.DATABASE_URL.includes('127.0.0.1') ||
-      env.DATABASE_URL.includes('localhost');
-    activePool = new Pool({
-      connectionString: env.DATABASE_URL,
-      ssl: isLocal ? false : { rejectUnauthorized: false },
-    });
-  }
-  return activePool;
+  if (activePool) return activePool;
+  const env = getEnv();
+  const isLocal =
+    env.DATABASE_URL.includes('127.0.0.1') ||
+    env.DATABASE_URL.includes('localhost');
+  const pool = new Pool({
+    connectionString: env.DATABASE_URL,
+    ssl: isLocal ? false : { rejectUnauthorized: false },
+  });
+  activePool = pool;
+  return pool;
 }
 
 export function setPoolForTests(pool: DbClient): void {
