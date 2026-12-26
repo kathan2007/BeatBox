@@ -42,7 +42,7 @@ Copy `.env.example` to `.env` in both `server/` and `client/`. Never commit `.en
 |---|---|---|
 | `PORT` | HTTP port | `5000` |
 | `CLIENT_ORIGIN` | Allowed CORS origin | `http://localhost:5173` |
-| `MONGODB_URI` | MongoDB connection string | `mongodb://127.0.0.1:27017/beatbox` |
+| `DATABASE_URL` | PostgreSQL connection string | `postgresql://postgres:postgres@127.0.0.1:5432/beatbox` |
 | `JWT_ACCESS_SECRET` | Secret for 15m access JWTs | `change_me_16_chars_min` |
 | `JWT_REFRESH_SECRET` | Secret for refresh tokens | `change_me_too_16_chars` |
 | `YOUTUBE_API_KEY` | YouTube Data API v3 key (server-only) | `AIza...` |
@@ -112,8 +112,8 @@ npm run test
 1. **Restrict `YOUTUBE_API_KEY` in Google Cloud Console**:
    - Under *API restrictions*, restrict key to **YouTube Data API v3** only.
    - Under *Application restrictions*, restrict by **IP addresses** (your Render server's outbound IPs) so the key cannot be abused elsewhere.
-2. **MongoDB Atlas (Free Tier)**: Create cluster, copy `MONGODB_URI`, allow server access.
-3. **Server on Render**: Deploy via `render.yaml` with `NODE_ENV=production`, `CLIENT_ORIGIN=https://your-app.vercel.app`, `YOUTUBE_API_KEY`, `YT_DAILY_QUOTA_BUDGET=9000`. Cross-site `SameSite=None; Secure` cookies and `trust proxy` are enabled automatically in production.
+2. **PostgreSQL (Neon / Supabase / Render Postgres — Free Tier)**: Create a PostgreSQL database and copy the `DATABASE_URL` (`postgresql://...`). Tables and indexes are created automatically on server startup.
+3. **Server on Render**: Deploy via `render.yaml` with `NODE_ENV=production`, `CLIENT_ORIGIN=https://your-app.vercel.app`, `DATABASE_URL`, `YOUTUBE_API_KEY`, `YT_DAILY_QUOTA_BUDGET=9000`. Cross-site `SameSite=None; Secure` cookies and `trust proxy` are enabled automatically in production.
 4. **Client on Vercel**: Build command `npm run build -w shared && npm run build -w client`, output `client/dist`, env `VITE_API_URL=https://your-server.onrender.com`.
 
 ---

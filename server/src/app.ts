@@ -3,10 +3,10 @@ import cors from 'cors';
 import express from 'express';
 import rateLimit from 'express-rate-limit';
 import helmet from 'helmet';
-import mongoose from 'mongoose';
 import { pinoHttp } from 'pino-http';
 import { getEnv } from './config/env.js';
 import { logger } from './config/logger.js';
+import { isDbConnected } from './db/index.js';
 import { createAuthRouter } from './routes/auth.js';
 import { createLibraryRouter } from './routes/library.js';
 import { createMeRouter } from './routes/me.js';
@@ -54,10 +54,9 @@ export function createApp(ytService: YouTubeService = defaultYouTubeService) {
   app.use('/api', generalLimiter);
 
   app.get('/api/health', (_req, res) => {
-    const dbReady = mongoose.connection.readyState === 1;
     sendSuccess(res, {
       status: 'ok',
-      db: dbReady ? 'connected' : 'disconnected',
+      db: isDbConnected() ? 'connected' : 'disconnected',
       uptime: Math.round(process.uptime()),
       timestamp: new Date().toISOString(),
     });

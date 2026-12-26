@@ -4,14 +4,13 @@ import type {
   RecommendationsHomeResponse,
   Track,
   TrackLanguage,
+  TrackSnapshot,
 } from '@beatbox/shared';
 import { logger } from '../config/logger.js';
-import { HistoryModel } from '../models/History.js';
-import { LikeModel } from '../models/Like.js';
-import { TrackModel } from '../models/Track.js';
+import { query } from '../db/index.js';
 import { getCoPlayBoostMap } from './coplay-service.js';
 import { getDecayedTasteProfile, getTopKeys } from './taste-engine.js';
-import { serializeTrack, YouTubeService } from './youtube-service.js';
+import { serializeTrack, type TrackRow, YouTubeService } from './youtube-service.js';
 
 const MAX_REFILLS_PER_USER_DAY = 3;
 const refillCounter = new Map<string, number>();
@@ -35,21 +34,36 @@ export function applyVarietyRules(
   const remaining = [...scoredTracks];
 
   while (result.length < limit && remaining.length > 0) {
-    const lastArtist = result[result.length - 1]?.artist.toLowerCase();
-    const secondLastArtist = result[result.length - 2]?.artist.toLowerCase();
+    const last = result[result.length - 1];
+    const secondLast = result[result.length - 2];
+
+    const lastArtist = last?.artist.toLowerCase();
+    const secondLastArtist = secondLast?.artist.toLowerCase();
     const blockedArtist =
       maxConsecutiveArtist === 2 && lastArtist && lastArtist === secondLastArtist
         ? lastArtist
         : null;
 
-    const pickIdx = remaining.findIndex(
-      (t) => !blockedArtist || t.artist.toLowerCase() !== blockedArtist
+    const lastChannel = last?.channelId;
+    const secondLastChannel = secondLast?.channelId;
+    const blockedChannel =
+      lastChannel && lastChannel === secondLastChannel ? lastChannel : null;
+
+    let pickIdx = remaining.findIndex(
+      (t) =>
+        (!blockedArtist || t.artist.toLowerCase() !== blockedArtist) &&
+        (!blockedChannel || t.channelId !== blockedChannel)
     );
+
+    if (pickIdx < 0 && blockedArtist) {
+      pickIdx = remaining.findIndex(
+        (t) => t.artist.toLowerCase() !== blockedArtist
+      );
+    }
 
     if (pickIdx >= 0) {
       result.push(remaining.splice(pickIdx, 1)[0]);
     } else {
-      // Only blocked artist remains; stop or append if nothing else
       result.push(remaining.shift()!);
     }
   }
@@ -73,7 +87,6 @@ export function scoreCandidateTrack(params: {
   const { track, sessionMood, currentTrack, tasteProfile, coPlayBoost, playedIds, likedArtists } =
     params;
 
-  // 1) 50% Session Vibe (0..50)
   let vibeScore = 0;
   if (track.moodTags.includes(sessionMood)) {
     vibeScore += 32;
@@ -96,7 +109,6 @@ export function scoreCandidateTrack(params: {
     vibeScore += 10;
   }
 
-  // 2) 30% Taste Match (0..30, can go negative if artist/tag penalized)
   let tasteScore = 0;
   const artistKey = track.artist.toLowerCase();
   const artistAffinity = tasteProfile?.artists[artistKey] ?? 0;
@@ -109,29 +121,31 @@ export function scoreCandidateTrack(params: {
         : 0;
     const langAffinity = tasteProfile.languages[track.language] ?? 0;
     const rawTaste = artistAffinity * 0.5 + tagAvg * 0.35 + langAffinity * 0.15;
-    // Normalize [-20..100] roughly to [-10..22]
     tasteScore += Math.max(-10, Math.min(22, rawTaste * 0.3));
   } else if (currentTrack && artistKey === currentTrack.artist.toLowerCase()) {
     tasteScore += 8;
   }
 
-  // Co-play edge boost (up to +8)
   tasteScore += Math.min(8, coPlayBoost * 2);
 
-  // 3) 20% Discovery (0..20)
   const neverPlayed = !playedIds.has(track.id);
+  const differentChannel =
+    currentTrack && track.channelId && currentTrack.channelId
+      ? track.channelId !== currentTrack.channelId
+      : false;
   const adjacentArtist =
     likedArtists.has(artistKey) ||
-    (currentTrack ? track.channelId === currentTrack.channelId : false) ||
     coPlayBoost > 0;
   const viewPrior = Math.min(6, Math.log10(Math.max(10, track.viewCount)) * 0.8);
   const isDiscovery = neverPlayed && track.moodTags.includes(sessionMood) && artistAffinity <= 0;
   const discoveryScore =
-    (neverPlayed ? 10 : 0) + (adjacentArtist ? 4 : 0) + viewPrior;
+    (neverPlayed ? 10 : 0) +
+    (differentChannel ? 6 : 0) +
+    (adjacentArtist ? 4 : 0) +
+    viewPrior;
 
   const totalScore = vibeScore + tasteScore + discoveryScore;
 
-  // Build human-readable "Why this song?" reason
   const reasons: string[] = [`${sessionMood.charAt(0).toUpperCase() + sessionMood.slice(1)} mood`];
   if (artistAffinity >= 3) {
     reasons.push(`you like ${track.artist}`);
@@ -148,15 +162,15 @@ export function scoreCandidateTrack(params: {
   };
 }
 
-function maybeTriggerBackgroundRefill(
+async function maybeTriggerRefill(
   ytService: YouTubeService,
   params: {
     mood: MoodTag;
     language: TrackLanguage;
-    artist?: string;
     userId?: string;
+    awaitResult?: boolean;
   }
-) {
+): Promise<void> {
   const day = new Date().toISOString().slice(0, 10);
   const key = `${params.userId ?? 'guest'}:${day}`;
   const used = refillCounter.get(key) ?? 0;
@@ -164,19 +178,25 @@ function maybeTriggerBackgroundRefill(
 
   refillCounter.set(key, used + 1);
   const langWord = params.language === 'hi' ? 'hindi' : params.language === 'pa' ? 'punjabi' : 'english';
-  const query = params.artist
-    ? `${params.mood} ${langWord} songs like ${params.artist}`
-    : `${params.mood} ${langWord} songs`;
+  const q =
+    params.mood === 'workout'
+      ? `bollywood ${langWord} workout gym motivation songs dangal sultan`
+      : `${params.mood} ${langWord} bollywood hit songs`;
 
-  ytService
-    .fetchAndUpsertFromYouTube(query, {
+  const promise = ytService
+    .fetchAndUpsertFromYouTube(q, {
       moodHint: params.mood,
       languageHint: params.language,
       maxResults: 15,
     })
+    .then(() => undefined)
     .catch((err) => {
-      logger.warn({ err, query }, 'Background mood refill failed');
+      logger.warn({ err, q }, 'Mood refill failed');
     });
+
+  if (params.awaitResult) {
+    await promise;
+  }
 }
 
 export async function getNextQueueTracks(
@@ -189,89 +209,118 @@ export async function getNextQueueTracks(
     userId?: string;
   }
 ): Promise<{ tracks: Track[]; degraded: boolean }> {
-  const currentDoc = params.currentId
-    ? await TrackModel.findById(params.currentId).lean()
+  const currentRes = params.currentId
+    ? await query<TrackRow>('SELECT * FROM tracks WHERE id = $1', [params.currentId])
     : null;
-  const currentTrack = currentDoc ? serializeTrack(currentDoc) : undefined;
-  const sessionMood: MoodTag =
-    params.mood ?? currentTrack?.moodTags[0] ?? 'chill';
+  const currentTrack = currentRes?.rows[0] ? serializeTrack(currentRes.rows[0]) : undefined;
+  const sessionMood: MoodTag = params.mood ?? currentTrack?.moodTags[0] ?? 'chill';
 
   const excludeSet = new Set<string>(params.excludeIds);
   if (params.currentId) excludeSet.add(params.currentId);
 
-  const [tasteProfile, coPlayMap, userHistory, userLikes] = await Promise.all([
+  const [tasteProfile, coPlayMap, userHistoryRes, userLikesRes] = await Promise.all([
     params.userId ? getDecayedTasteProfile(params.userId) : Promise.resolve(null),
     getCoPlayBoostMap(params.currentId),
     params.userId
-      ? HistoryModel.find({ userId: params.userId })
-          .sort({ playedAt: -1 })
-          .limit(50)
-          .select('trackId')
-          .lean()
-      : Promise.resolve([]),
+      ? query<{ track_id: string }>(
+          'SELECT track_id FROM history WHERE user_id = $1 ORDER BY played_at DESC LIMIT 50',
+          [params.userId]
+        )
+      : Promise.resolve({ rows: [] as { track_id: string }[] }),
     params.userId
-      ? LikeModel.find({ userId: params.userId }).select('snapshot.artist').lean()
-      : Promise.resolve([]),
+      ? query<{ snapshot: TrackSnapshot }>(
+          'SELECT snapshot FROM likes WHERE user_id = $1',
+          [params.userId]
+        )
+      : Promise.resolve({ rows: [] as { snapshot: TrackSnapshot }[] }),
   ]);
 
   const playedIds = new Set<string>([
     ...excludeSet,
-    ...userHistory.map((h) => h.trackId),
+    ...userHistoryRes.rows.map((h) => h.track_id),
   ]);
   const likedArtists = new Set(
-    userLikes.map((l) => l.snapshot.artist.toLowerCase())
+    userLikesRes.rows.map((l) => l.snapshot.artist.toLowerCase())
   );
 
-  // Pull candidate pool (~60 tracks) from local DB
-  let candidates = await TrackModel.find({
-    _id: { $nin: Array.from(excludeSet) },
-    playable: true,
-    embeddable: true,
-    moodTags: sessionMood,
-  })
-    .sort({ viewCount: -1 })
-    .limit(60)
-    .lean();
+  const excludeArr = Array.from(excludeSet);
+  const moodPattern = `%"${sessionMood}"%`;
 
-  // Trigger background refill if < 15 unplayed candidates remain for sessionMood
-  if (candidates.length < 15) {
-    maybeTriggerBackgroundRefill(ytService, {
+  let candidatesRes = await query<TrackRow>(
+    `SELECT * FROM tracks
+     WHERE playable = true AND embeddable = true
+       AND NOT (id = ANY($1::text[]))
+       AND mood_tags::text ILIKE $2
+     ORDER BY view_count DESC
+     LIMIT 60`,
+    [excludeArr, moodPattern]
+  );
+
+  let candidates = candidatesRes.rows;
+
+  const diverseCandidates = currentTrack
+    ? candidates.filter((c) => c.channel_id !== currentTrack.channelId)
+    : candidates;
+
+  if (diverseCandidates.length < 6) {
+    await maybeTriggerRefill(ytService, {
       mood: sessionMood,
       language: currentTrack?.language ?? 'hi',
-      artist: currentTrack?.artist,
       userId: params.userId,
+      awaitResult: true,
+    });
+    candidatesRes = await query<TrackRow>(
+      `SELECT * FROM tracks
+       WHERE playable = true AND embeddable = true
+         AND NOT (id = ANY($1::text[]))
+         AND mood_tags::text ILIKE $2
+       ORDER BY view_count DESC
+       LIMIT 60`,
+      [excludeArr, moodPattern]
+    );
+    candidates = candidatesRes.rows;
+  } else if (candidates.length < 15) {
+    void maybeTriggerRefill(ytService, {
+      mood: sessionMood,
+      language: currentTrack?.language ?? 'hi',
+      userId: params.userId,
+      awaitResult: false,
     });
   }
 
-  // If mood pool is thin, widen to adjacent moods or all playable tracks
   if (candidates.length < params.limit) {
-    const extra = await TrackModel.find({
-      _id: { $nin: [...Array.from(excludeSet), ...candidates.map((c) => c._id)] },
-      playable: true,
-      embeddable: true,
-    })
-      .sort({ viewCount: -1 })
-      .limit(60 - candidates.length)
-      .lean();
-    candidates = [...candidates, ...extra];
+    const excludePlus = [...excludeArr, ...candidates.map((c) => c.id)];
+    const adjMoods = ADJACENT_MOODS[sessionMood] ?? ['chill'];
+    const extraRes = await query<TrackRow>(
+      `SELECT * FROM tracks
+       WHERE playable = true AND embeddable = true
+         AND NOT (id = ANY($1::text[]))
+       ORDER BY view_count DESC
+       LIMIT 60`,
+      [excludePlus]
+    );
+    const adjFiltered = extraRes.rows
+      .filter((r) => (r.mood_tags ?? []).some((m) => adjMoods.includes(m as MoodTag)))
+      .slice(0, params.limit - candidates.length);
+    candidates = [...candidates, ...adjFiltered];
   }
 
-  // Quota-exhausted relaxation: if still empty, allow older played tracks (except currentId)
   let degraded = false;
   if (candidates.length === 0) {
     degraded = true;
-    candidates = await TrackModel.find({
-      _id: { $ne: params.currentId ?? '' },
-      playable: true,
-      embeddable: true,
-    })
-      .sort({ viewCount: -1 })
-      .limit(30)
-      .lean();
+    const fallbackRes = await query<TrackRow>(
+      `SELECT * FROM tracks
+       WHERE playable = true AND embeddable = true
+         AND id <> $1
+       ORDER BY view_count DESC
+       LIMIT 30`,
+      [params.currentId ?? '']
+    );
+    candidates = fallbackRes.rows;
   }
 
-  const scored = candidates.map((doc) => {
-    const track = serializeTrack(doc);
+  const scored = candidates.map((row) => {
+    const track = serializeTrack(row);
     const s = scoreCandidateTrack({
       track,
       sessionMood,
@@ -290,7 +339,6 @@ export async function getNextQueueTracks(
 
   scored.sort((a, b) => b.score - a.score);
 
-  // Reserve ~20% of batch for discovery tracks
   const discoveryTarget = Math.max(1, Math.round(params.limit * 0.2));
   const discoveryPicks = scored
     .filter((s) => s.isDiscovery)
@@ -302,11 +350,13 @@ export async function getNextQueueTracks(
     .slice(0, params.limit * 2)
     .map((s) => s.track);
 
-  // Interleave discovery picks naturally into the batch
   const combined: Track[] = [];
   let eIdx = 0;
   let dIdx = 0;
-  while (combined.length < params.limit * 2 && (eIdx < exploitPicks.length || dIdx < discoveryPicks.length)) {
+  while (
+    combined.length < params.limit * 2 &&
+    (eIdx < exploitPicks.length || dIdx < discoveryPicks.length)
+  ) {
     for (let k = 0; k < 4 && eIdx < exploitPicks.length; k++) {
       combined.push(exploitPicks[eIdx++]);
     }
@@ -326,14 +376,13 @@ export async function getHomeRecommendations(
     return { sections: [], coldStart: true };
   }
 
-  const [profile, likes, history] = await Promise.all([
+  const [profile, likesRes, historyRes] = await Promise.all([
     getDecayedTasteProfile(userId),
-    LikeModel.find({ userId }).select('trackId').lean(),
-    HistoryModel.find({ userId })
-      .sort({ playedAt: -1 })
-      .limit(50)
-      .select('trackId snapshot completed')
-      .lean(),
+    query<{ track_id: string }>('SELECT track_id FROM likes WHERE user_id = $1', [userId]),
+    query<{ track_id: string }>(
+      'SELECT track_id FROM history WHERE user_id = $1 ORDER BY played_at DESC LIMIT 50',
+      [userId]
+    ),
   ]);
 
   const topTags = profile ? getTopKeys(profile.tags, 3) : [];
@@ -344,33 +393,35 @@ export async function getHomeRecommendations(
   }
 
   const excludeIds = [
-    ...likes.map((l) => l.trackId),
-    ...history.map((h) => h.trackId),
+    ...likesRes.rows.map((l) => l.track_id),
+    ...historyRes.rows.map((h) => h.track_id),
   ];
 
-  // 1) Made For You (70% exploit / 30% explore)
-  const exploitDocs = await TrackModel.find({
-    _id: { $nin: excludeIds },
-    playable: true,
-    embeddable: true,
-    moodTags: { $in: topTags },
-  })
-    .sort({ viewCount: -1 })
-    .limit(14)
-    .lean();
+  // Fetch playable pool and filter mood_tags cleanly
+  const poolRes = await query<TrackRow>(
+    `SELECT * FROM tracks
+     WHERE playable = true AND embeddable = true
+       AND NOT (id = ANY($1::text[]))
+     ORDER BY view_count DESC
+     LIMIT 100`,
+    [excludeIds]
+  );
+
+  const exploitDocs = poolRes.rows
+    .filter((r) => (r.mood_tags ?? []).some((t) => topTags.includes(t)))
+    .slice(0, 14);
+  const exploitIds = new Set(exploitDocs.map((d) => d.id));
 
   const adjacentMoods = Array.from(
     new Set(topTags.flatMap((t) => ADJACENT_MOODS[t] ?? ['chill']))
   );
-  const exploreDocs = await TrackModel.find({
-    _id: { $nin: [...excludeIds, ...exploitDocs.map((d) => d._id)] },
-    playable: true,
-    embeddable: true,
-    moodTags: { $in: adjacentMoods },
-  })
-    .sort({ viewCount: -1 })
-    .limit(8)
-    .lean();
+  const exploreDocs = poolRes.rows
+    .filter(
+      (r) =>
+        !exploitIds.has(r.id) &&
+        (r.mood_tags ?? []).some((t) => adjacentMoods.includes(t as MoodTag))
+    )
+    .slice(0, 8);
 
   const madeForYou = [
     ...exploitDocs.slice(0, 10).map(serializeTrack),
@@ -387,65 +438,60 @@ export async function getHomeRecommendations(
     });
   }
 
-  // 2) Because you listened to {artist}
   for (const artistKey of topArtists.slice(0, 2)) {
-    const artistDocs = await TrackModel.find({
-      playable: true,
-      embeddable: true,
-      artist: new RegExp(artistKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'),
-    })
-      .sort({ viewCount: -1 })
-      .limit(10)
-      .lean();
-    if (artistDocs.length > 0) {
+    const artistRes = await query<TrackRow>(
+      `SELECT * FROM tracks
+       WHERE playable = true AND embeddable = true
+         AND artist ILIKE $1
+       ORDER BY view_count DESC
+       LIMIT 10`,
+      [`%${artistKey}%`]
+    );
+    if (artistRes.rows.length > 0) {
       sections.push({
         id: `artist-${artistKey}`,
-        title: `Because you listened to ${artistDocs[0].artist}`,
-        tracks: artistDocs.map(serializeTrack),
+        title: `Because you listened to ${artistRes.rows[0].artist}`,
+        tracks: artistRes.rows.map(serializeTrack),
       });
     }
   }
 
-  // 3) More {mood} for you
   const primaryMood = topTags[0];
   if (primaryMood) {
-    const moodDocs = await TrackModel.find({
-      playable: true,
-      embeddable: true,
-      moodTags: primaryMood,
-    })
-      .sort({ viewCount: -1 })
-      .limit(12)
-      .lean();
-    if (moodDocs.length > 0) {
+    const moodRes = await query<TrackRow>(
+      `SELECT * FROM tracks
+       WHERE playable = true AND embeddable = true
+         AND mood_tags::text ILIKE $1
+       ORDER BY view_count DESC
+       LIMIT 12`,
+      [`%"${primaryMood}"%`]
+    );
+    if (moodRes.rows.length > 0) {
       sections.push({
         id: `more-${primaryMood}`,
         title: `More ${primaryMood.charAt(0).toUpperCase() + primaryMood.slice(1)} for you`,
-        tracks: moodDocs.map(serializeTrack),
+        tracks: moodRes.rows.map(serializeTrack),
       });
     }
   }
 
-  // 4) Your Workout Mix (if workout tag positive)
   if ((profile.tags['workout'] ?? 0) > 0) {
-    const workoutDocs = await TrackModel.find({
-      playable: true,
-      embeddable: true,
-      moodTags: 'workout',
-    })
-      .sort({ viewCount: -1 })
-      .limit(12)
-      .lean();
-    if (workoutDocs.length > 0) {
+    const workoutRes = await query<TrackRow>(
+      `SELECT * FROM tracks
+       WHERE playable = true AND embeddable = true
+         AND mood_tags::text ILIKE '%"workout"%'
+       ORDER BY view_count DESC
+       LIMIT 12`
+    );
+    if (workoutRes.rows.length > 0) {
       sections.push({
         id: 'your-workout-mix',
         title: 'Your Workout Mix',
-        tracks: workoutDocs.map(serializeTrack),
+        tracks: workoutRes.rows.map(serializeTrack),
       });
     }
   }
 
-  // 5) Discover something new (explore only)
   if (exploreDocs.length > 0) {
     sections.push({
       id: 'discover-new',

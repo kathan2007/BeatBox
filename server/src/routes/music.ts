@@ -2,8 +2,8 @@ import type { MoodTag } from '@beatbox/shared';
 import { Router } from 'express';
 import { z } from 'zod';
 import { getEnv } from '../config/env.js';
+import { query } from '../db/index.js';
 import { optionalAuth, type AuthenticatedRequest } from '../middleware/auth.js';
-import { TrackModel } from '../models/Track.js';
 import { getQuotaStatus } from '../services/quota-manager.js';
 import {
   getHomeRecommendations,
@@ -12,6 +12,7 @@ import {
 import {
   defaultYouTubeService,
   serializeTrack,
+  type TrackRow,
   YouTubeService,
 } from '../services/youtube-service.js';
 import { AppError } from '../utils/errors.js';
@@ -58,34 +59,44 @@ export function createMusicRouter(ytService: YouTubeService = defaultYouTubeServ
     try {
       const { mood } = browseParamsSchema.parse(req.params);
       const { limit, lang } = browseQuerySchema.parse(req.query);
+      const moodPattern = `%"${mood}"%`;
 
-      const filter: Record<string, unknown> = {
-        playable: true,
-        embeddable: true,
-        moodTags: mood,
+      const fetchBrowseRows = async () => {
+        if (lang) {
+          return query<TrackRow>(
+            `SELECT * FROM tracks
+             WHERE playable = true AND embeddable = true
+               AND mood_tags::text ILIKE $1
+               AND language = $2
+             ORDER BY view_count DESC
+             LIMIT $3`,
+            [moodPattern, lang, limit]
+          );
+        }
+        return query<TrackRow>(
+          `SELECT * FROM tracks
+           WHERE playable = true AND embeddable = true
+             AND mood_tags::text ILIKE $1
+           ORDER BY view_count DESC
+           LIMIT $2`,
+          [moodPattern, limit]
+        );
       };
-      if (lang) filter.language = lang;
 
-      let docs = await TrackModel.find(filter)
-        .sort({ viewCount: -1 })
-        .limit(limit)
-        .lean();
-
+      let docsRes = await fetchBrowseRows();
       let degraded = false;
-      if (docs.length < 8) {
+
+      if (docsRes.rows.length < 8) {
         const ytRes = await ytService.fetchAndUpsertFromYouTube(
           `${mood} ${lang === 'en' ? 'english' : 'hindi'} songs`,
           { moodHint: mood as MoodTag, languageHint: lang ?? 'hi', maxResults: 20 }
         );
         degraded = ytRes.degraded;
-        docs = await TrackModel.find(filter)
-          .sort({ viewCount: -1 })
-          .limit(limit)
-          .lean();
+        docsRes = await fetchBrowseRows();
       }
 
       sendSuccess(res, {
-        tracks: docs.map(serializeTrack),
+        tracks: docsRes.rows.map(serializeTrack),
         degraded,
       });
     } catch (err) {
@@ -99,19 +110,18 @@ export function createMusicRouter(ytService: YouTubeService = defaultYouTubeServ
       if (!name) {
         throw new AppError(400, 'INVALID_ARTIST', 'Artist name is required');
       }
-      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const docs = await TrackModel.find({
-        playable: true,
-        embeddable: true,
-        artist: new RegExp(escaped, 'i'),
-      })
-        .sort({ viewCount: -1 })
-        .limit(30)
-        .lean();
+      const docsRes = await query<TrackRow>(
+        `SELECT * FROM tracks
+         WHERE playable = true AND embeddable = true
+           AND artist ILIKE $1
+         ORDER BY view_count DESC
+         LIMIT 30`,
+        [`%${name}%`]
+      );
 
       sendSuccess(res, {
         artist: name,
-        tracks: docs.map(serializeTrack),
+        tracks: docsRes.rows.map(serializeTrack),
       });
     } catch (err) {
       next(err);
@@ -120,11 +130,14 @@ export function createMusicRouter(ytService: YouTubeService = defaultYouTubeServ
 
   router.get('/tracks/:id', async (req, res, next) => {
     try {
-      const doc = await TrackModel.findById(req.params.id).lean();
-      if (!doc) {
+      const docRes = await query<TrackRow>('SELECT * FROM tracks WHERE id = $1', [
+        req.params.id,
+      ]);
+      const row = docRes.rows[0];
+      if (!row) {
         throw new AppError(404, 'TRACK_NOT_FOUND', 'Track not found');
       }
-      sendSuccess(res, { track: serializeTrack(doc) });
+      sendSuccess(res, { track: serializeTrack(row) });
     } catch (err) {
       next(err);
     }
@@ -132,9 +145,7 @@ export function createMusicRouter(ytService: YouTubeService = defaultYouTubeServ
 
   router.post('/tracks/:id/unplayable', async (req, res, next) => {
     try {
-      await TrackModel.findByIdAndUpdate(req.params.id, {
-        $set: { playable: false },
-      });
+      await query('UPDATE tracks SET playable = false WHERE id = $1', [req.params.id]);
       sendSuccess(res, { markedUnplayable: true });
     } catch (err) {
       next(err);

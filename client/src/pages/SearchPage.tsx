@@ -63,7 +63,8 @@ export default function SearchPage({
           onChange={(e) => setInput(e.target.value)}
           placeholder="Search Hindi, Bollywood, Punjabi, or English songs..."
           aria-label="Search songs"
-          className="w-full pl-12 pr-10 py-3 rounded-pill bg-card border border-border text-sm sm:text-base text-white placeholder:text-text-secondary focus:border-accent"
+          style={{ color: '#F5F5F7', WebkitTextFillColor: '#F5F5F7', caretColor: '#22C55E' }}
+          className="w-full pl-12 pr-10 py-3 rounded-pill bg-[#1B1B24] border border-border text-sm sm:text-base text-[#F5F5F7] placeholder:text-[#A1A1AA] focus:border-accent"
         />
         {input && (
           <button
@@ -152,7 +153,7 @@ export default function SearchPage({
             <TrackRow
               track={track}
               index={idx}
-              queueContext={tracks}
+              resetMoodOnPlay
               onOpenMenu={onOpenMenu}
             />
           )}

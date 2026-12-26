@@ -1,35 +1,19 @@
-import mongoose from 'mongoose';
 import { createApp } from './app.js';
 import { getEnv } from './config/env.js';
 import { logger } from './config/logger.js';
-import { TrackModel } from './models/Track.js';
-
-async function ensureTrackIndexes() {
-  try {
-    const indexes = await TrackModel.collection.indexes();
-    for (const idx of indexes) {
-      if (idx.name && idx.textIndexVersion && idx.language_override !== 'textLangOverride') {
-        await TrackModel.collection.dropIndex(idx.name);
-        logger.info({ index: idx.name }, 'Dropped stale Track text index');
-      }
-    }
-    await TrackModel.syncIndexes();
-  } catch (err) {
-    logger.warn({ err }, 'Could not sync Track indexes');
-  }
-}
+import { ensureSchema, getPool, setDbConnected } from './db/index.js';
 
 async function main() {
   const env = getEnv();
 
   try {
-    await mongoose.connect(env.MONGODB_URI);
-    logger.info('Connected to MongoDB');
-    await ensureTrackIndexes();
+    await ensureSchema();
+    logger.info('Connected to PostgreSQL and verified schema');
   } catch (err) {
+    setDbConnected(false);
     logger.warn(
       { err },
-      'Could not connect to MongoDB on startup; guest music routes remain available'
+      'Could not connect to PostgreSQL on startup; check DATABASE_URL'
     );
   }
 
@@ -41,7 +25,7 @@ async function main() {
   const shutdown = async () => {
     logger.info('Shutting down server...');
     server.close();
-    await mongoose.disconnect();
+    await getPool().end?.();
     process.exit(0);
   };
 

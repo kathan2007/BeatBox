@@ -1,8 +1,9 @@
+import crypto from 'node:crypto';
+import type { PlaylistTrackItem } from '@beatbox/shared';
 import { Router } from 'express';
-import mongoose from 'mongoose';
 import { z } from 'zod';
+import { query } from '../db/index.js';
 import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.js';
-import { PlaylistModel, type PlaylistDocument } from '../models/Playlist.js';
 import { recordTasteAction } from '../services/taste-engine.js';
 import { AppError } from '../utils/errors.js';
 import { sendSuccess } from '../utils/response.js';
@@ -29,34 +30,36 @@ const reorderSchema = z.object({
   trackIds: z.array(z.string().min(1)).min(1),
 });
 
-function serializePlaylist(
-  doc: Pick<
-    PlaylistDocument,
-    '_id' | 'userId' | 'name' | 'description' | 'isPublic' | 'tracks' | 'createdAt' | 'updatedAt'
-  >
-) {
+interface PlaylistRow {
+  id: string;
+  user_id: string;
+  name: string;
+  description: string | null;
+  is_public: boolean;
+  tracks: PlaylistTrackItem[];
+  created_at: Date;
+  updated_at: Date;
+}
+
+function serializePlaylist(row: PlaylistRow) {
   return {
-    id: doc._id.toString(),
-    userId: doc.userId.toString(),
-    name: doc.name,
-    description: doc.description,
-    isPublic: doc.isPublic,
-    tracks: doc.tracks.map((t) => ({
+    id: row.id,
+    userId: row.user_id,
+    name: row.name,
+    description: row.description ?? undefined,
+    isPublic: row.is_public,
+    tracks: (row.tracks ?? []).map((t) => ({
       trackId: t.trackId,
-      addedAt: t.addedAt instanceof Date ? t.addedAt.toISOString() : String(t.addedAt),
+      addedAt: t.addedAt,
       snapshot: t.snapshot,
     })),
-    createdAt: doc.createdAt instanceof Date ? doc.createdAt.toISOString() : String(doc.createdAt),
-    updatedAt: doc.updatedAt instanceof Date ? doc.updatedAt.toISOString() : String(doc.updatedAt),
+    createdAt: new Date(row.created_at).toISOString(),
+    updatedAt: new Date(row.updated_at).toISOString(),
   };
 }
 
-function assertValidObjectId(id: string | string[]): string {
-  const value = Array.isArray(id) ? id[0] : id;
-  if (!value || !mongoose.Types.ObjectId.isValid(value)) {
-    throw new AppError(404, 'PLAYLIST_NOT_FOUND', 'Playlist not found');
-  }
-  return value;
+function paramStr(id: string | string[]): string {
+  return Array.isArray(id) ? id[0] : id;
 }
 
 export function createPlaylistsRouter(): Router {
@@ -66,17 +69,19 @@ export function createPlaylistsRouter(): Router {
   router.get('/', async (req: AuthenticatedRequest, res, next) => {
     try {
       const { limit, offset } = paginationQuerySchema.parse(req.query);
-      const [docs, total] = await Promise.all([
-        PlaylistModel.find({ userId: req.userId })
-          .sort({ updatedAt: -1 })
-          .skip(offset)
-          .limit(limit)
-          .lean(),
-        PlaylistModel.countDocuments({ userId: req.userId }),
+      const [docsRes, countRes] = await Promise.all([
+        query<PlaylistRow>(
+          'SELECT * FROM playlists WHERE user_id = $1 ORDER BY updated_at DESC LIMIT $2 OFFSET $3',
+          [req.userId, limit, offset]
+        ),
+        query<{ total: string }>(
+          'SELECT COUNT(*)::text AS total FROM playlists WHERE user_id = $1',
+          [req.userId]
+        ),
       ]);
       sendSuccess(res, {
-        playlists: docs.map((d) => serializePlaylist(d)),
-        total,
+        playlists: docsRes.rows.map(serializePlaylist),
+        total: Number(countRes.rows[0]?.total ?? 0),
         limit,
         offset,
       });
@@ -88,14 +93,14 @@ export function createPlaylistsRouter(): Router {
   router.post('/', async (req: AuthenticatedRequest, res, next) => {
     try {
       const parsed = createPlaylistSchema.parse(req.body);
-      const doc = await PlaylistModel.create({
-        userId: req.userId,
-        name: parsed.name,
-        description: parsed.description,
-        isPublic: parsed.isPublic,
-        tracks: [],
-      });
-      sendSuccess(res, { playlist: serializePlaylist(doc) }, 201);
+      const id = crypto.randomUUID();
+      const inserted = await query<PlaylistRow>(
+        `INSERT INTO playlists (id, user_id, name, description, is_public, tracks)
+         VALUES ($1, $2, $3, $4, $5, '[]'::jsonb)
+         RETURNING *`,
+        [id, req.userId, parsed.name, parsed.description ?? null, parsed.isPublic]
+      );
+      sendSuccess(res, { playlist: serializePlaylist(inserted.rows[0]) }, 201);
     } catch (err) {
       next(err);
     }
@@ -103,15 +108,16 @@ export function createPlaylistsRouter(): Router {
 
   router.get('/:id', async (req: AuthenticatedRequest, res, next) => {
     try {
-      const id = assertValidObjectId(req.params.id);
-      const doc = await PlaylistModel.findById(id).lean();
-      if (!doc) {
+      const id = paramStr(req.params.id);
+      const found = await query<PlaylistRow>('SELECT * FROM playlists WHERE id = $1', [id]);
+      const row = found.rows[0];
+      if (!row) {
         throw new AppError(404, 'PLAYLIST_NOT_FOUND', 'Playlist not found');
       }
-      if (doc.userId.toString() !== req.userId) {
+      if (row.user_id !== req.userId) {
         throw new AppError(403, 'FORBIDDEN', 'You do not have access to this playlist');
       }
-      sendSuccess(res, { playlist: serializePlaylist(doc) });
+      sendSuccess(res, { playlist: serializePlaylist(row) });
     } catch (err) {
       next(err);
     }
@@ -119,22 +125,30 @@ export function createPlaylistsRouter(): Router {
 
   router.patch('/:id', async (req: AuthenticatedRequest, res, next) => {
     try {
-      const id = assertValidObjectId(req.params.id);
+      const id = paramStr(req.params.id);
       const parsed = updatePlaylistSchema.parse(req.body);
-      const existing = await PlaylistModel.findById(id);
+      const found = await query<PlaylistRow>('SELECT * FROM playlists WHERE id = $1', [id]);
+      const existing = found.rows[0];
       if (!existing) {
         throw new AppError(404, 'PLAYLIST_NOT_FOUND', 'Playlist not found');
       }
-      if (existing.userId.toString() !== req.userId) {
+      if (existing.user_id !== req.userId) {
         throw new AppError(403, 'FORBIDDEN', 'You do not have access to this playlist');
       }
 
-      if (parsed.name !== undefined) existing.name = parsed.name;
-      if (parsed.description !== undefined) existing.description = parsed.description;
-      if (parsed.isPublic !== undefined) existing.isPublic = parsed.isPublic;
-      await existing.save();
-
-      sendSuccess(res, { playlist: serializePlaylist(existing) });
+      const updated = await query<PlaylistRow>(
+        `UPDATE playlists
+         SET name = $1, description = $2, is_public = $3, updated_at = NOW()
+         WHERE id = $4
+         RETURNING *`,
+        [
+          parsed.name ?? existing.name,
+          parsed.description !== undefined ? parsed.description : existing.description,
+          parsed.isPublic !== undefined ? parsed.isPublic : existing.is_public,
+          id,
+        ]
+      );
+      sendSuccess(res, { playlist: serializePlaylist(updated.rows[0]) });
     } catch (err) {
       next(err);
     }
@@ -142,15 +156,16 @@ export function createPlaylistsRouter(): Router {
 
   router.delete('/:id', async (req: AuthenticatedRequest, res, next) => {
     try {
-      const id = assertValidObjectId(req.params.id);
-      const existing = await PlaylistModel.findById(id);
+      const id = paramStr(req.params.id);
+      const found = await query<PlaylistRow>('SELECT * FROM playlists WHERE id = $1', [id]);
+      const existing = found.rows[0];
       if (!existing) {
         throw new AppError(404, 'PLAYLIST_NOT_FOUND', 'Playlist not found');
       }
-      if (existing.userId.toString() !== req.userId) {
+      if (existing.user_id !== req.userId) {
         throw new AppError(403, 'FORBIDDEN', 'You do not have access to this playlist');
       }
-      await existing.deleteOne();
+      await query('DELETE FROM playlists WHERE id = $1', [id]);
       sendSuccess(res, { deleted: true });
     } catch (err) {
       next(err);
@@ -159,28 +174,37 @@ export function createPlaylistsRouter(): Router {
 
   router.post('/:id/tracks', async (req: AuthenticatedRequest, res, next) => {
     try {
-      const id = assertValidObjectId(req.params.id);
+      const id = paramStr(req.params.id);
       const parsed = addTrackSchema.parse(req.body);
-      const existing = await PlaylistModel.findById(id);
+      const found = await query<PlaylistRow>('SELECT * FROM playlists WHERE id = $1', [id]);
+      const existing = found.rows[0];
       if (!existing) {
         throw new AppError(404, 'PLAYLIST_NOT_FOUND', 'Playlist not found');
       }
-      if (existing.userId.toString() !== req.userId) {
+      if (existing.user_id !== req.userId) {
         throw new AppError(403, 'FORBIDDEN', 'You do not have access to this playlist');
       }
 
-      const alreadyInPlaylist = existing.tracks.some((t) => t.trackId === parsed.trackId);
-      if (!alreadyInPlaylist) {
-        existing.tracks.push({
-          trackId: parsed.trackId,
-          addedAt: new Date(),
-          snapshot: parsed.snapshot,
-        });
-        await existing.save();
+      const tracks = existing.tracks ?? [];
+      if (!tracks.some((t) => t.trackId === parsed.trackId)) {
+        const nextTracks: PlaylistTrackItem[] = [
+          ...tracks,
+          {
+            trackId: parsed.trackId,
+            addedAt: new Date().toISOString(),
+            snapshot: parsed.snapshot,
+          },
+        ];
+        const updated = await query<PlaylistRow>(
+          'UPDATE playlists SET tracks = $1::jsonb, updated_at = NOW() WHERE id = $2 RETURNING *',
+          [JSON.stringify(nextTracks), id]
+        );
         await recordTasteAction(req.userId!, {
           type: 'addToPlaylist',
           snapshot: parsed.snapshot,
         });
+        sendSuccess(res, { playlist: serializePlaylist(updated.rows[0]) });
+        return;
       }
 
       sendSuccess(res, { playlist: serializePlaylist(existing) });
@@ -191,18 +215,23 @@ export function createPlaylistsRouter(): Router {
 
   router.delete('/:id/tracks/:trackId', async (req: AuthenticatedRequest, res, next) => {
     try {
-      const id = assertValidObjectId(req.params.id);
-      const existing = await PlaylistModel.findById(id);
+      const id = paramStr(req.params.id);
+      const trackId = paramStr(req.params.trackId);
+      const found = await query<PlaylistRow>('SELECT * FROM playlists WHERE id = $1', [id]);
+      const existing = found.rows[0];
       if (!existing) {
         throw new AppError(404, 'PLAYLIST_NOT_FOUND', 'Playlist not found');
       }
-      if (existing.userId.toString() !== req.userId) {
+      if (existing.user_id !== req.userId) {
         throw new AppError(403, 'FORBIDDEN', 'You do not have access to this playlist');
       }
 
-      existing.tracks = existing.tracks.filter((t) => t.trackId !== req.params.trackId);
-      await existing.save();
-      sendSuccess(res, { playlist: serializePlaylist(existing) });
+      const nextTracks = (existing.tracks ?? []).filter((t) => t.trackId !== trackId);
+      const updated = await query<PlaylistRow>(
+        'UPDATE playlists SET tracks = $1::jsonb, updated_at = NOW() WHERE id = $2 RETURNING *',
+        [JSON.stringify(nextTracks), id]
+      );
+      sendSuccess(res, { playlist: serializePlaylist(updated.rows[0]) });
     } catch (err) {
       next(err);
     }
@@ -210,18 +239,19 @@ export function createPlaylistsRouter(): Router {
 
   router.put('/:id/order', async (req: AuthenticatedRequest, res, next) => {
     try {
-      const id = assertValidObjectId(req.params.id);
+      const id = paramStr(req.params.id);
       const parsed = reorderSchema.parse(req.body);
-      const existing = await PlaylistModel.findById(id);
+      const found = await query<PlaylistRow>('SELECT * FROM playlists WHERE id = $1', [id]);
+      const existing = found.rows[0];
       if (!existing) {
         throw new AppError(404, 'PLAYLIST_NOT_FOUND', 'Playlist not found');
       }
-      if (existing.userId.toString() !== req.userId) {
+      if (existing.user_id !== req.userId) {
         throw new AppError(403, 'FORBIDDEN', 'You do not have access to this playlist');
       }
 
-      const byId = new Map(existing.tracks.map((t) => [t.trackId, t]));
-      const reordered = [];
+      const byId = new Map((existing.tracks ?? []).map((t) => [t.trackId, t]));
+      const reordered: PlaylistTrackItem[] = [];
       for (const tid of parsed.trackIds) {
         const item = byId.get(tid);
         if (item) {
@@ -233,9 +263,11 @@ export function createPlaylistsRouter(): Router {
         reordered.push(leftover);
       }
 
-      existing.tracks = reordered;
-      await existing.save();
-      sendSuccess(res, { playlist: serializePlaylist(existing) });
+      const updated = await query<PlaylistRow>(
+        'UPDATE playlists SET tracks = $1::jsonb, updated_at = NOW() WHERE id = $2 RETURNING *',
+        [JSON.stringify(reordered), id]
+      );
+      sendSuccess(res, { playlist: serializePlaylist(updated.rows[0]) });
     } catch (err) {
       next(err);
     }
@@ -249,15 +281,16 @@ export function createPublicPlaylistsRouter(): Router {
 
   router.get('/:id', async (req, res, next) => {
     try {
-      const id = assertValidObjectId(req.params.id);
-      const doc = await PlaylistModel.findOne({
-        _id: id,
-        isPublic: true,
-      }).lean();
-      if (!doc) {
+      const id = paramStr(req.params.id);
+      const found = await query<PlaylistRow>(
+        'SELECT * FROM playlists WHERE id = $1 AND is_public = true',
+        [id]
+      );
+      const row = found.rows[0];
+      if (!row) {
         throw new AppError(404, 'PLAYLIST_NOT_FOUND', 'Public playlist not found');
       }
-      sendSuccess(res, { playlist: serializePlaylist(doc) });
+      sendSuccess(res, { playlist: serializePlaylist(row) });
     } catch (err) {
       next(err);
     }

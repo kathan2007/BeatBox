@@ -1,4 +1,4 @@
-import type { Track } from '@beatbox/shared';
+import { MOOD_THEMES, type MoodId, type Track } from '@beatbox/shared';
 import { ExternalLink, Heart, MoreHorizontal, Pause, Play, Trash2 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { useLikes, useToggleLike } from '../../hooks/use-library';
@@ -10,6 +10,7 @@ interface TrackRowProps {
   track: Track;
   index?: number;
   queueContext?: Track[];
+  resetMoodOnPlay?: boolean;
   onOpenMenu?: (track: Track) => void;
   onRemove?: () => void;
 }
@@ -18,6 +19,7 @@ export function TrackRow({
   track,
   index,
   queueContext,
+  resetMoodOnPlay = false,
   onOpenMenu,
   onRemove,
 }: TrackRowProps) {
@@ -34,9 +36,15 @@ export function TrackRow({
   const isLiked = likedIds.has(track.id);
   const displayTitle = track.cleanTitle || track.title;
 
+  const explicitMood = resetMoodOnPlay
+    ? (track.moodTags.find((m) => m in MOOD_THEMES) as MoodId | undefined)
+    : undefined;
+
   return (
     <div
-      onClick={() => (isCurrent ? togglePlay() : playTrack(track, queueContext))}
+      onClick={() =>
+        isCurrent ? togglePlay() : playTrack(track, queueContext, explicitMood)
+      }
       onContextMenu={(e) => {
         if (onOpenMenu) {
           e.preventDefault();

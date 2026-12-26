@@ -1,11 +1,8 @@
-import { MongoMemoryServer } from 'mongodb-memory-server';
-import mongoose from 'mongoose';
 import request from 'supertest';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../app.js';
 import { resetEnvCacheForTests } from '../config/env.js';
-import { CoPlayModel } from '../models/CoPlay.js';
-import { TrackModel } from '../models/Track.js';
+import { query } from '../db/index.js';
 import { getCoPlayBoostMap, recordCoPlay } from '../services/coplay-service.js';
 import { applyVarietyRules, getHomeRecommendations } from '../services/recommendation-service.js';
 import {
@@ -14,74 +11,45 @@ import {
   computeTasteUpdate,
 } from '../services/taste-engine.js';
 import { YouTubeService } from '../services/youtube-service.js';
-
-let mongod: MongoMemoryServer;
+import { clearTestTables, setupTestPg } from './pg-test-helper.js';
 
 beforeAll(async () => {
   process.env.NODE_ENV = 'test';
+  process.env.DATABASE_URL = 'postgresql://test:test@127.0.0.1:5432/beatbox_test';
   process.env.JWT_ACCESS_SECRET = 'test_access_secret_12345';
   process.env.JWT_REFRESH_SECRET = 'test_refresh_secret_12345';
   process.env.YOUTUBE_API_KEY = 'fake_yt_key';
   resetEnvCacheForTests();
-
-  mongod = await MongoMemoryServer.create();
-  await mongoose.connect(mongod.getUri());
-});
-
-afterAll(async () => {
-  await mongoose.disconnect();
-  await mongod.stop();
+  await setupTestPg();
 });
 
 beforeEach(async () => {
-  const collections = mongoose.connection.collections;
-  for (const key of Object.keys(collections)) {
-    await collections[key].deleteMany({});
-  }
+  await clearTestTables();
 });
 
 async function seedTestTracks() {
-  const docs = [];
   for (let i = 1; i <= 10; i++) {
-    docs.push({
-      _id: `rom-${i}`,
-      title: `Romantic Song ${i}`,
-      cleanTitle: `Romantic Song ${i}`,
-      artist: i <= 5 ? 'Arijit Singh' : `Singer ${i}`,
-      channelId: 'ch-rom',
-      channelTitle: 'Zee Music',
-      thumbnail: '',
-      durationSec: 220,
-      viewCount: 1000000 - i * 1000,
-      moodTags: ['romantic'],
-      language: 'hi',
-      energy: 'low',
-      embeddable: true,
-      playable: true,
-    });
+    await query(
+      `INSERT INTO tracks (id, title, clean_title, artist, channel_id, channel_title, duration_sec, view_count, mood_tags, language, energy, embeddable, playable)
+       VALUES ($1, $2, $2, $3, 'ch-rom', 'Zee Music', 220, $4, '["romantic"]'::jsonb, 'hi', 'low', true, true)`,
+      [
+        `rom-${i}`,
+        `Romantic Song ${i}`,
+        i <= 5 ? 'Arijit Singh' : `Singer ${i}`,
+        1000000 - i * 1000,
+      ]
+    );
   }
   for (let i = 1; i <= 6; i++) {
-    docs.push({
-      _id: `work-${i}`,
-      title: `Workout Song ${i}`,
-      cleanTitle: `Workout Song ${i}`,
-      artist: i <= 3 ? 'Badshah' : `Gym Artist ${i}`,
-      channelId: 'ch-work',
-      channelTitle: 'T-Series',
-      thumbnail: '',
-      durationSec: 190,
-      viewCount: 900000,
-      moodTags: ['workout'],
-      language: 'hi',
-      energy: 'high',
-      embeddable: true,
-      playable: true,
-    });
+    await query(
+      `INSERT INTO tracks (id, title, clean_title, artist, channel_id, channel_title, duration_sec, view_count, mood_tags, language, energy, embeddable, playable)
+       VALUES ($1, $2, $2, $3, 'ch-work', 'T-Series', 190, 900000, '["workout"]'::jsonb, 'hi', 'high', true, true)`,
+      [`work-${i}`, `Workout Song ${i}`, i <= 3 ? 'Badshah' : `Gym Artist ${i}`]
+    );
   }
-  await TrackModel.insertMany(docs);
 }
 
-describe('Session-Aware Recommendation Engine & Taste Profile', () => {
+describe('Session-Aware Recommendation Engine & Taste Profile (PostgreSQL)', () => {
   it('applies daily decay (0.98^days), clamps [-20, 100], and scores events accurately', () => {
     expect(clampScore(150)).toBe(100);
     expect(clampScore(-50)).toBe(-20);
@@ -157,8 +125,10 @@ describe('Session-Aware Recommendation Engine & Taste Profile', () => {
   it('increments CoPlay edges and boosts next recommendations', async () => {
     await recordCoPlay('rom-1', 'rom-2');
     await recordCoPlay('rom-1', 'rom-2');
-    const edge = await CoPlayModel.findOne({ fromTrackId: 'rom-1', toTrackId: 'rom-2' });
-    expect(edge?.weight).toBe(2);
+    const edgeRes = await query<{ weight: number }>(
+      "SELECT weight FROM co_play WHERE from_track_id = 'rom-1' AND to_track_id = 'rom-2'"
+    );
+    expect(Number(edgeRes.rows[0]?.weight)).toBe(2);
 
     const boosts = await getCoPlayBoostMap('rom-1');
     expect(boosts.get('rom-2')).toBeGreaterThan(1.5);
@@ -180,11 +150,9 @@ describe('Session-Aware Recommendation Engine & Taste Profile', () => {
     const token = reg.body.data.accessToken as string;
     const userId = reg.body.data.user.id as string;
 
-    // Cold start initially
     const cold = await getHomeRecommendations(userId);
     expect(cold.coldStart).toBe(true);
 
-    // Like 5 romantic Arijit Singh songs
     for (let i = 1; i <= 5; i++) {
       await request(app)
         .put(`/api/likes/rom-${i}`)
@@ -201,7 +169,6 @@ describe('Session-Aware Recommendation Engine & Taste Profile', () => {
         });
     }
 
-    // Skip 5 Badshah workout songs early
     for (let i = 1; i <= 5; i++) {
       await request(app)
         .post('/api/history')
@@ -223,7 +190,6 @@ describe('Session-Aware Recommendation Engine & Taste Profile', () => {
         });
     }
 
-    // Next queue for romantic mood should return romantic tracks & exclude played/excluded
     const nextRes = await request(app)
       .get('/api/next?currentId=rom-1&mood=romantic&exclude=rom-2&limit=5')
       .set('Authorization', `Bearer ${token}`);
@@ -239,7 +205,6 @@ describe('Session-Aware Recommendation Engine & Taste Profile', () => {
     expect(nextTracks.every((t) => t.moodTags.includes('romantic'))).toBe(true);
     expect(nextTracks.every((t) => t.isAuto === true)).toBe(true);
 
-    // Home recommendations now personalized to romantic / Arijit Singh
     const home = await getHomeRecommendations(userId);
     expect(home.coldStart).toBe(false);
     expect(home.sections.some((s) => s.id === 'made-for-you')).toBe(true);

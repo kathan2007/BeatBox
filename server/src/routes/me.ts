@@ -1,16 +1,11 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { query } from '../db/index.js';
 import {
   REFRESH_COOKIE_NAME,
   requireAuth,
   type AuthenticatedRequest,
 } from '../middleware/auth.js';
-import { HistoryModel } from '../models/History.js';
-import { LikeModel } from '../models/Like.js';
-import { PlaylistModel } from '../models/Playlist.js';
-import { RefreshTokenModel } from '../models/RefreshToken.js';
-import { TasteProfileModel } from '../models/TasteProfile.js';
-import { UserModel } from '../models/User.js';
 import {
   getDecayedTasteProfile,
   resetTasteProfile,
@@ -18,7 +13,7 @@ import {
 } from '../services/taste-engine.js';
 import { AppError } from '../utils/errors.js';
 import { sendSuccess } from '../utils/response.js';
-import { serializeUser } from './auth.js';
+import { serializeUser, type UserRow } from './auth.js';
 
 const updateMeSchema = z.object({
   displayName: z.string().trim().min(1).max(60).optional(),
@@ -43,7 +38,8 @@ export function createMeRouter(): Router {
 
   router.get('/', async (req: AuthenticatedRequest, res, next) => {
     try {
-      const user = await UserModel.findById(req.userId);
+      const found = await query<UserRow>('SELECT * FROM users WHERE id = $1', [req.userId]);
+      const user = found.rows[0];
       if (!user) {
         throw new AppError(404, 'USER_NOT_FOUND', 'User not found');
       }
@@ -56,18 +52,18 @@ export function createMeRouter(): Router {
   router.patch('/', async (req: AuthenticatedRequest, res, next) => {
     try {
       const parsed = updateMeSchema.parse(req.body);
-      const update: Record<string, unknown> = {};
-      if (parsed.displayName !== undefined) update.displayName = parsed.displayName;
-
-      const user = await UserModel.findByIdAndUpdate(
-        req.userId,
-        { $set: update },
-        { new: true }
-      );
-      if (!user) {
+      const found = await query<UserRow>('SELECT * FROM users WHERE id = $1', [req.userId]);
+      const existing = found.rows[0];
+      if (!existing) {
         throw new AppError(404, 'USER_NOT_FOUND', 'User not found');
       }
-      sendSuccess(res, { user: serializeUser(user) });
+
+      const nextName = parsed.displayName ?? existing.display_name;
+      const updated = await query<UserRow>(
+        'UPDATE users SET display_name = $1, updated_at = NOW() WHERE id = $2 RETURNING *',
+        [nextName, req.userId]
+      );
+      sendSuccess(res, { user: serializeUser(updated.rows[0]) });
     } catch (err) {
       next(err);
     }
@@ -76,29 +72,21 @@ export function createMeRouter(): Router {
   router.patch('/settings', async (req: AuthenticatedRequest, res, next) => {
     try {
       const parsed = updateSettingsSchema.parse(req.body);
-      const update: Record<string, unknown> = {};
-      if (parsed.autoContinue !== undefined) {
-        update['settings.autoContinue'] = parsed.autoContinue;
-      }
-      if (parsed.theme !== undefined) {
-        update['settings.theme'] = parsed.theme;
-      }
-      if (parsed.preferredLanguages !== undefined) {
-        update['settings.preferredLanguages'] = parsed.preferredLanguages;
-      }
-      if (parsed.showWhyThisSong !== undefined) {
-        update['settings.showWhyThisSong'] = parsed.showWhyThisSong;
-      }
-
-      const user = await UserModel.findByIdAndUpdate(
-        req.userId,
-        { $set: update },
-        { new: true }
-      );
-      if (!user) {
+      const found = await query<UserRow>('SELECT * FROM users WHERE id = $1', [req.userId]);
+      const existing = found.rows[0];
+      if (!existing) {
         throw new AppError(404, 'USER_NOT_FOUND', 'User not found');
       }
-      sendSuccess(res, { user: serializeUser(user) });
+
+      const nextSettings = {
+        ...existing.settings,
+        ...parsed,
+      };
+      const updated = await query<UserRow>(
+        'UPDATE users SET settings = $1::jsonb, updated_at = NOW() WHERE id = $2 RETURNING *',
+        [JSON.stringify(nextSettings), req.userId]
+      );
+      sendSuccess(res, { user: serializeUser(updated.rows[0]) });
     } catch (err) {
       next(err);
     }
@@ -108,20 +96,22 @@ export function createMeRouter(): Router {
     try {
       const parsed = onboardingSchema.parse(req.body);
       await seedTasteFromOnboarding(req.userId!, parsed);
-      const user = await UserModel.findByIdAndUpdate(
-        req.userId,
-        {
-          $set: {
-            onboardingDone: true,
-            'settings.preferredLanguages': parsed.languages,
-          },
-        },
-        { new: true }
-      );
-      if (!user) {
+
+      const found = await query<UserRow>('SELECT * FROM users WHERE id = $1', [req.userId]);
+      const existing = found.rows[0];
+      if (!existing) {
         throw new AppError(404, 'USER_NOT_FOUND', 'User not found');
       }
-      sendSuccess(res, { user: serializeUser(user) });
+
+      const nextSettings = {
+        ...existing.settings,
+        preferredLanguages: parsed.languages,
+      };
+      const updated = await query<UserRow>(
+        'UPDATE users SET onboarding_done = true, settings = $1::jsonb, updated_at = NOW() WHERE id = $2 RETURNING *',
+        [JSON.stringify(nextSettings), req.userId]
+      );
+      sendSuccess(res, { user: serializeUser(updated.rows[0]) });
     } catch (err) {
       next(err);
     }
@@ -148,9 +138,9 @@ export function createMeRouter(): Router {
   router.post('/taste/reset', async (req: AuthenticatedRequest, res, next) => {
     try {
       await resetTasteProfile(req.userId!);
-      await UserModel.findByIdAndUpdate(req.userId, {
-        $set: { onboardingDone: false },
-      });
+      await query('UPDATE users SET onboarding_done = false, updated_at = NOW() WHERE id = $1', [
+        req.userId,
+      ]);
       sendSuccess(res, { ok: true });
     } catch (err) {
       next(err);
@@ -159,15 +149,7 @@ export function createMeRouter(): Router {
 
   router.delete('/', async (req: AuthenticatedRequest, res, next) => {
     try {
-      const userId = req.userId!;
-      await Promise.all([
-        PlaylistModel.deleteMany({ userId }),
-        LikeModel.deleteMany({ userId }),
-        HistoryModel.deleteMany({ userId }),
-        RefreshTokenModel.deleteMany({ userId }),
-        TasteProfileModel.deleteMany({ userId }),
-        UserModel.deleteOne({ _id: userId }),
-      ]);
+      await query('DELETE FROM users WHERE id = $1', [req.userId]);
       res.clearCookie(REFRESH_COOKIE_NAME);
       sendSuccess(res, { deleted: true });
     } catch (err) {

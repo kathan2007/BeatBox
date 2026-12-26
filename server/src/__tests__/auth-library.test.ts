@@ -1,11 +1,9 @@
-import { MongoMemoryServer } from 'mongodb-memory-server';
-import mongoose from 'mongoose';
 import request from 'supertest';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
 import { resetEnvCacheForTests } from '../config/env.js';
+import { clearTestTables, setupTestPg } from './pg-test-helper.js';
 
-let mongod: MongoMemoryServer;
 let app: ReturnType<typeof createApp>;
 
 const sampleSnapshot = {
@@ -20,26 +18,17 @@ const sampleSnapshot = {
 
 beforeAll(async () => {
   process.env.NODE_ENV = 'test';
+  process.env.DATABASE_URL = 'postgresql://test:test@127.0.0.1:5432/beatbox_test';
   process.env.JWT_ACCESS_SECRET = 'test_access_secret_12345';
   process.env.JWT_REFRESH_SECRET = 'test_refresh_secret_12345';
   process.env.YOUTUBE_API_KEY = 'fake_yt_key';
   resetEnvCacheForTests();
+  await setupTestPg();
   app = createApp();
-
-  mongod = await MongoMemoryServer.create();
-  await mongoose.connect(mongod.getUri());
-});
-
-afterAll(async () => {
-  await mongoose.disconnect();
-  await mongod.stop();
 });
 
 beforeEach(async () => {
-  const collections = mongoose.connection.collections;
-  for (const key of Object.keys(collections)) {
-    await collections[key].deleteMany({});
-  }
+  await clearTestTables();
 });
 
 async function registerUser(email: string, displayName = 'Tester') {
@@ -52,7 +41,7 @@ async function registerUser(email: string, displayName = 'Tester') {
   return { agent, res };
 }
 
-describe('Auth, Playlists, Likes & Library Sync', () => {
+describe('Auth, Playlists, Likes & Library Sync (PostgreSQL)', () => {
   it('registers, logs in, rotates refresh token, and revokes on logout', async () => {
     const { agent, res: regRes } = await registerUser('alice@example.com', 'Alice');
     expect(regRes.status).toBe(201);

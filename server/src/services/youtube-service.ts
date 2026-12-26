@@ -1,8 +1,7 @@
 import type { MoodTag, Track, TrackEnergy, TrackLanguage } from '@beatbox/shared';
 import { getEnv } from '../config/env.js';
 import { logger } from '../config/logger.js';
-import { SearchCacheModel } from '../models/SearchCache.js';
-import { TrackModel } from '../models/Track.js';
+import { query } from '../db/index.js';
 import {
   detectEnergy,
   detectLanguage,
@@ -19,6 +18,7 @@ import {
 const YT_API_BASE = 'https://www.googleapis.com/youtube/v3';
 const MIN_DURATION_SEC = 60;
 const MAX_DURATION_SEC = 720; // 12 minutes
+const SEARCH_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export interface YouTubeSearchItem {
   id: { videoId?: string };
@@ -49,47 +49,47 @@ export interface YouTubeVideoItem {
   };
 }
 
-export interface TrackFields {
-  _id: string;
+export interface TrackRow {
+  id: string;
   title: string;
-  cleanTitle: string;
+  clean_title: string;
   artist: string;
-  channelId: string;
-  channelTitle: string;
+  channel_id: string;
+  channel_title: string;
   thumbnail: string;
-  durationSec: number;
-  viewCount: number;
-  ytTags?: string[];
-  moodTags?: string[];
+  duration_sec: number;
+  view_count: string | number;
+  yt_tags: string[];
+  mood_tags: string[];
   language: TrackLanguage;
   energy: TrackEnergy;
   embeddable: boolean;
   playable: boolean;
 }
 
-export function serializeTrack(doc: TrackFields): Track {
+export function serializeTrack(row: TrackRow): Track {
   return {
-    id: doc._id,
-    title: doc.title,
-    cleanTitle: doc.cleanTitle,
-    artist: doc.artist,
-    channelId: doc.channelId,
-    channelTitle: doc.channelTitle,
-    thumbnail: doc.thumbnail,
-    durationSec: doc.durationSec,
-    viewCount: doc.viewCount,
-    ytTags: doc.ytTags ?? [],
-    moodTags: (doc.moodTags ?? []) as MoodTag[],
-    language: doc.language,
-    energy: doc.energy,
-    embeddable: doc.embeddable,
-    playable: doc.playable,
-    youtubeUrl: `https://www.youtube.com/watch?v=${doc._id}`,
+    id: row.id,
+    title: row.title,
+    cleanTitle: row.clean_title,
+    artist: row.artist,
+    channelId: row.channel_id,
+    channelTitle: row.channel_title,
+    thumbnail: row.thumbnail,
+    durationSec: Number(row.duration_sec),
+    viewCount: Number(row.view_count),
+    ytTags: row.yt_tags ?? [],
+    moodTags: (row.mood_tags ?? []) as MoodTag[],
+    language: row.language,
+    energy: row.energy,
+    embeddable: row.embeddable,
+    playable: row.playable,
+    youtubeUrl: `https://www.youtube.com/watch?v=${row.id}`,
   };
 }
 
-export function normalizeQueryKey(query: string): string {
-  return query.trim().toLowerCase().replace(/\s+/g, ' ');
+export function normalizeQueryKey(q: string): string {
+  return q.trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
 export class YouTubeService {
@@ -110,7 +110,7 @@ export class YouTubeService {
   }
 
   public async fetchAndUpsertFromYouTube(
-    query: string,
+    searchQuery: string,
     options: {
       moodHint?: MoodTag;
       languageHint?: TrackLanguage;
@@ -118,7 +118,7 @@ export class YouTubeService {
       budgetOverride?: number;
     } = {}
   ): Promise<{ tracks: Track[]; degraded: boolean }> {
-    const queryKey = normalizeQueryKey(query);
+    const queryKey = normalizeQueryKey(searchQuery);
 
     const existingFlight = this.inFlight.get(queryKey);
     if (existingFlight) {
@@ -128,16 +128,22 @@ export class YouTubeService {
 
     let degraded = false;
     const promise = (async () => {
-      const cached = await SearchCacheModel.findOne({ queryKey }).lean();
-      if (cached && cached.videoIds.length > 0) {
-        const docs = await TrackModel.find({
-          _id: { $in: cached.videoIds },
-          playable: true,
-          embeddable: true,
-        }).lean();
-        if (docs.length > 0) {
-          const byId = new Map(docs.map((d) => [d._id, serializeTrack(d)]));
-          return cached.videoIds
+      const cacheCutoff = new Date(Date.now() - SEARCH_CACHE_TTL_MS);
+      const cacheRes = await query<{ video_ids: string[] }>(
+        'SELECT video_ids FROM search_cache WHERE query_key = $1 AND fetched_at >= $2',
+        [queryKey, cacheCutoff]
+      );
+
+      const cachedIds = cacheRes.rows[0]?.video_ids ?? [];
+      if (cachedIds.length > 0) {
+        const placeholders = cachedIds.map((_, i) => `$${i + 1}`).join(', ');
+        const docsRes = await query<TrackRow>(
+          `SELECT * FROM tracks WHERE id IN (${placeholders}) AND playable = true AND embeddable = true`,
+          cachedIds
+        );
+        if (docsRes.rows.length > 0) {
+          const byId = new Map(docsRes.rows.map((r) => [r.id, serializeTrack(r)]));
+          return cachedIds
             .map((id) => byId.get(id))
             .filter((t): t is Track => Boolean(t));
         }
@@ -150,6 +156,7 @@ export class YouTubeService {
         degraded = true;
         return [];
       }
+
       const env = getEnv();
       const searchUrl = new URL(`${YT_API_BASE}/search`);
       searchUrl.searchParams.set('key', env.YOUTUBE_API_KEY);
@@ -164,7 +171,7 @@ export class YouTubeService {
         options.languageHint === 'en' ? 'en' : 'hi'
       );
       searchUrl.searchParams.set('maxResults', String(options.maxResults ?? 20));
-      searchUrl.searchParams.set('q', query);
+      searchUrl.searchParams.set('q', searchQuery);
 
       const searchJson = await this.fetchJson<{ items?: YouTubeSearchItem[] }>(
         searchUrl.toString()
@@ -176,10 +183,12 @@ export class YouTubeService {
         .filter((id): id is string => Boolean(id));
 
       if (videoIds.length === 0) {
-        await SearchCacheModel.findOneAndUpdate(
-          { queryKey },
-          { $set: { videoIds: [], fetchedAt: new Date() } },
-          { upsert: true }
+        await query(
+          `INSERT INTO search_cache (query_key, video_ids, fetched_at)
+           VALUES ($1, '[]'::jsonb, NOW())
+           ON CONFLICT (query_key)
+           DO UPDATE SET video_ids = '[]'::jsonb, fetched_at = NOW()`,
+          [queryKey]
         );
         return [];
       }
@@ -232,47 +241,64 @@ export class YouTubeService {
           item.snippet?.thumbnails?.default?.url ||
           `https://i.ytimg.com/vi/${item.id}/hqdefault.jpg`;
 
-        const doc = await TrackModel.findByIdAndUpdate(
-          item.id,
-          {
-            $set: {
-              title: rawTitle,
-              cleanTitle,
-              artist,
-              channelId: item.snippet?.channelId ?? '',
-              channelTitle,
-              thumbnail,
-              durationSec,
-              viewCount: Number(item.statistics?.viewCount ?? 0),
-              ytTags,
-              moodTags,
-              language,
-              energy,
-              embeddable: true,
-              fetchedAt: new Date(),
-            },
-            $setOnInsert: {
-              playable: true,
-              playCount: 0,
-            },
-          },
-          { upsert: true, new: true }
-        ).lean();
+        const viewCount = Number(item.statistics?.viewCount ?? 0);
 
-        if (doc && doc.playable) {
-          validTracks.push(serializeTrack(doc));
+        const upsertRes = await query<TrackRow>(
+          `INSERT INTO tracks (
+             id, title, clean_title, artist, channel_id, channel_title,
+             thumbnail, duration_sec, view_count, yt_tags, mood_tags,
+             language, energy, embeddable, playable, fetched_at, play_count
+           ) VALUES (
+             $1, $2, $3, $4, $5, $6,
+             $7, $8, $9, $10::jsonb, $11::jsonb,
+             $12, $13, true, true, NOW(), 0
+           )
+           ON CONFLICT (id)
+           DO UPDATE SET
+             title = EXCLUDED.title,
+             clean_title = EXCLUDED.clean_title,
+             artist = EXCLUDED.artist,
+             channel_id = EXCLUDED.channel_id,
+             channel_title = EXCLUDED.channel_title,
+             thumbnail = EXCLUDED.thumbnail,
+             duration_sec = EXCLUDED.duration_sec,
+             view_count = EXCLUDED.view_count,
+             yt_tags = EXCLUDED.yt_tags,
+             mood_tags = EXCLUDED.mood_tags,
+             language = EXCLUDED.language,
+             energy = EXCLUDED.energy,
+             embeddable = true,
+             fetched_at = NOW()
+           RETURNING *`,
+          [
+            item.id,
+            rawTitle,
+            cleanTitle,
+            artist,
+            item.snippet?.channelId ?? '',
+            channelTitle,
+            thumbnail,
+            durationSec,
+            viewCount,
+            JSON.stringify(ytTags),
+            JSON.stringify(moodTags),
+            language,
+            energy,
+          ]
+        );
+
+        const row = upsertRes.rows[0];
+        if (row && row.playable) {
+          validTracks.push(serializeTrack(row));
         }
       }
 
-      await SearchCacheModel.findOneAndUpdate(
-        { queryKey },
-        {
-          $set: {
-            videoIds: validTracks.map((t) => t.id),
-            fetchedAt: new Date(),
-          },
-        },
-        { upsert: true }
+      await query(
+        `INSERT INTO search_cache (query_key, video_ids, fetched_at)
+         VALUES ($1, $2::jsonb, NOW())
+         ON CONFLICT (query_key)
+         DO UPDATE SET video_ids = EXCLUDED.video_ids, fetched_at = NOW()`,
+        [queryKey, JSON.stringify(validTracks.map((t) => t.id))]
       );
 
       return validTracks;
@@ -292,45 +318,42 @@ export class YouTubeService {
   }
 
   public async search(
-    query: string,
+    searchQuery: string,
     limit = 20,
     cursor?: string
   ): Promise<{ tracks: Track[]; degraded: boolean; nextCursor?: string }> {
-    const skip = cursor ? Math.max(0, Number(cursor) || 0) : 0;
-    const escaped = query.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const regex = new RegExp(escaped, 'i');
+    const offset = cursor ? Math.max(0, Number(cursor) || 0) : 0;
+    const likePattern = `%${searchQuery.trim()}%`;
 
-    const localDocs = await TrackModel.find({
-      playable: true,
-      embeddable: true,
-      $or: [
-        { cleanTitle: regex },
-        { title: regex },
-        { artist: regex },
-        { channelTitle: regex },
-        { ytTags: regex },
-      ],
-    })
-      .sort({ viewCount: -1 })
-      .skip(skip)
-      .limit(limit + 1)
-      .lean();
+    const localRes = await query<TrackRow>(
+      `SELECT * FROM tracks
+       WHERE playable = true AND embeddable = true
+         AND (
+           clean_title ILIKE $1
+           OR title ILIKE $1
+           OR artist ILIKE $1
+           OR channel_title ILIKE $1
+           OR yt_tags::text ILIKE $1
+         )
+       ORDER BY view_count DESC
+       LIMIT $2 OFFSET $3`,
+      [likePattern, limit + 1, offset]
+    );
 
-    if (localDocs.length >= 8 || skip > 0) {
-      const hasMore = localDocs.length > limit;
-      const sliced = localDocs.slice(0, limit).map(serializeTrack);
+    if (localRes.rows.length >= 8 || offset > 0) {
+      const hasMore = localRes.rows.length > limit;
+      const sliced = localRes.rows.slice(0, limit).map(serializeTrack);
       return {
         tracks: sliced,
         degraded: false,
-        nextCursor: hasMore ? String(skip + limit) : undefined,
+        nextCursor: hasMore ? String(offset + limit) : undefined,
       };
     }
 
-    // Fewer than 8 local results -> check cache or YouTube
-    const ytRes = await this.fetchAndUpsertFromYouTube(query, { maxResults: 20 });
+    const ytRes = await this.fetchAndUpsertFromYouTube(searchQuery, { maxResults: 20 });
     const mergedMap = new Map<string, Track>();
-    for (const d of localDocs) {
-      mergedMap.set(d._id, serializeTrack(d));
+    for (const r of localRes.rows) {
+      mergedMap.set(r.id, serializeTrack(r));
     }
     for (const t of ytRes.tracks) {
       mergedMap.set(t.id, t);

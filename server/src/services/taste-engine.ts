@@ -1,7 +1,6 @@
 import type { TrackLanguage, TrackSnapshot } from '@beatbox/shared';
 import { TASTE_WEIGHTS } from '@beatbox/shared';
-import type { Types } from 'mongoose';
-import { TasteProfileModel } from '../models/TasteProfile.js';
+import { query } from '../db/index.js';
 
 export const SCORE_MIN = -20;
 export const SCORE_MAX = 100;
@@ -57,7 +56,10 @@ export function computeTasteUpdate(
   action: TasteAction,
   now = new Date()
 ) {
-  const elapsedDays = Math.max(0, (now.getTime() - current.lastDecayAt.getTime()) / MS_PER_DAY);
+  const elapsedDays = Math.max(
+    0,
+    (now.getTime() - current.lastDecayAt.getTime()) / MS_PER_DAY
+  );
   const artists = applyDecayToMap(current.artists, elapsedDays);
   const tags = applyDecayToMap(current.tags, elapsedDays);
   const languages = applyDecayToMap(current.languages, elapsedDays);
@@ -106,27 +108,43 @@ export function computeTasteUpdate(
   return { artists, tags, languages, lastDecayAt: now };
 }
 
-export async function getDecayedTasteProfile(userId: string | Types.ObjectId) {
-  const doc = await TasteProfileModel.findOne({ userId }).lean();
+interface TasteRow {
+  artists: Record<string, number>;
+  tags: Record<string, number>;
+  languages: Record<string, number>;
+  last_decay_at: Date;
+  updated_at: Date;
+}
+
+export async function getDecayedTasteProfile(userId: string) {
+  const res = await query<TasteRow>(
+    'SELECT artists, tags, languages, last_decay_at, updated_at FROM taste_profiles WHERE user_id = $1',
+    [userId]
+  );
+  const doc = res.rows[0];
   if (!doc) return null;
 
   const now = new Date();
-  const lastDecayAt = doc.lastDecayAt ? new Date(doc.lastDecayAt) : now;
+  const lastDecayAt = doc.last_decay_at ? new Date(doc.last_decay_at) : now;
   const elapsedDays = Math.max(0, (now.getTime() - lastDecayAt.getTime()) / MS_PER_DAY);
 
   return {
     artists: applyDecayToMap(doc.artists ?? {}, elapsedDays),
     tags: applyDecayToMap(doc.tags ?? {}, elapsedDays),
     languages: applyDecayToMap(doc.languages ?? {}, elapsedDays),
-    updatedAt: doc.updatedAt,
+    updatedAt: new Date(doc.updated_at),
   };
 }
 
 export async function recordTasteAction(
-  userId: string | Types.ObjectId,
+  userId: string,
   action: TasteAction
 ): Promise<void> {
-  const existing = await TasteProfileModel.findOne({ userId });
+  const res = await query<TasteRow>(
+    'SELECT artists, tags, languages, last_decay_at, updated_at FROM taste_profiles WHERE user_id = $1',
+    [userId]
+  );
+  const existing = res.rows[0];
   const now = new Date();
 
   const updated = computeTasteUpdate(
@@ -134,35 +152,45 @@ export async function recordTasteAction(
       artists: existing?.artists ?? {},
       tags: existing?.tags ?? {},
       languages: existing?.languages ?? {},
-      lastDecayAt: existing?.lastDecayAt ?? now,
+      lastDecayAt: existing?.last_decay_at ? new Date(existing.last_decay_at) : now,
     },
     action,
     now
   );
 
-  await TasteProfileModel.findOneAndUpdate(
-    { userId },
-    {
-      $set: {
-        artists: updated.artists,
-        tags: updated.tags,
-        languages: updated.languages,
-        lastDecayAt: updated.lastDecayAt,
-      },
-    },
-    { upsert: true, new: true }
+  await query(
+    `INSERT INTO taste_profiles (user_id, artists, tags, languages, last_decay_at, updated_at)
+     VALUES ($1, $2::jsonb, $3::jsonb, $4::jsonb, $5, $5)
+     ON CONFLICT (user_id)
+     DO UPDATE SET
+       artists = EXCLUDED.artists,
+       tags = EXCLUDED.tags,
+       languages = EXCLUDED.languages,
+       last_decay_at = EXCLUDED.last_decay_at,
+       updated_at = EXCLUDED.updated_at`,
+    [
+      userId,
+      JSON.stringify(updated.artists),
+      JSON.stringify(updated.tags),
+      JSON.stringify(updated.languages),
+      updated.lastDecayAt,
+    ]
   );
 }
 
 export async function seedTasteFromOnboarding(
-  userId: string | Types.ObjectId,
+  userId: string,
   input: {
     languages: TrackLanguage[];
     moods: string[];
     artists?: string[];
   }
 ): Promise<void> {
-  const existing = await TasteProfileModel.findOne({ userId });
+  const res = await query<TasteRow>(
+    'SELECT artists, tags, languages FROM taste_profiles WHERE user_id = $1',
+    [userId]
+  );
+  const existing = res.rows[0];
   const now = new Date();
   const tags = { ...(existing?.tags ?? {}) };
   const languages = { ...(existing?.languages ?? {}) };
@@ -180,20 +208,26 @@ export async function seedTasteFromOnboarding(
     if (key) artists[key] = clampScore(Math.max(artists[key] ?? 0, 10));
   }
 
-  await TasteProfileModel.findOneAndUpdate(
-    { userId },
-    {
-      $set: {
-        artists,
-        tags,
-        languages,
-        lastDecayAt: now,
-      },
-    },
-    { upsert: true }
+  await query(
+    `INSERT INTO taste_profiles (user_id, artists, tags, languages, last_decay_at, updated_at)
+     VALUES ($1, $2::jsonb, $3::jsonb, $4::jsonb, $5, $5)
+     ON CONFLICT (user_id)
+     DO UPDATE SET
+       artists = EXCLUDED.artists,
+       tags = EXCLUDED.tags,
+       languages = EXCLUDED.languages,
+       last_decay_at = EXCLUDED.last_decay_at,
+       updated_at = EXCLUDED.updated_at`,
+    [
+      userId,
+      JSON.stringify(artists),
+      JSON.stringify(tags),
+      JSON.stringify(languages),
+      now,
+    ]
   );
 }
 
-export async function resetTasteProfile(userId: string | Types.ObjectId): Promise<void> {
-  await TasteProfileModel.deleteOne({ userId });
+export async function resetTasteProfile(userId: string): Promise<void> {
+  await query('DELETE FROM taste_profiles WHERE user_id = $1', [userId]);
 }

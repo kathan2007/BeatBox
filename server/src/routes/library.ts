@@ -1,10 +1,9 @@
+import crypto from 'node:crypto';
+import type { PlaylistTrackItem, TrackSnapshot } from '@beatbox/shared';
 import { Router } from 'express';
 import { z } from 'zod';
+import { query } from '../db/index.js';
 import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.js';
-import { HistoryModel } from '../models/History.js';
-import { LikeModel } from '../models/Like.js';
-import { PlaylistModel } from '../models/Playlist.js';
-import { TrackModel } from '../models/Track.js';
 import { recordCoPlay } from '../services/coplay-service.js';
 import { recordTasteAction } from '../services/taste-engine.js';
 import { sendSuccess } from '../utils/response.js';
@@ -73,6 +72,24 @@ const importBodySchema = z.object({
     .optional(),
 });
 
+interface LikeRow {
+  track_id: string;
+  snapshot: TrackSnapshot;
+  liked_at: Date;
+}
+
+interface HistoryRow {
+  id: string;
+  track_id: string;
+  snapshot: TrackSnapshot;
+  mood: string | null;
+  played_at: Date;
+  listened_sec: number;
+  listened_pct: number;
+  completed: boolean;
+  skipped: boolean;
+}
+
 export function createLibraryRouter(): Router {
   const router = Router();
   router.use(requireAuth);
@@ -80,21 +97,23 @@ export function createLibraryRouter(): Router {
   router.get('/likes', async (req: AuthenticatedRequest, res, next) => {
     try {
       const { limit, offset } = paginationQuerySchema.parse(req.query);
-      const [docs, total] = await Promise.all([
-        LikeModel.find({ userId: req.userId })
-          .sort({ likedAt: -1 })
-          .skip(offset)
-          .limit(limit)
-          .lean(),
-        LikeModel.countDocuments({ userId: req.userId }),
+      const [docsRes, countRes] = await Promise.all([
+        query<LikeRow>(
+          'SELECT track_id, snapshot, liked_at FROM likes WHERE user_id = $1 ORDER BY liked_at DESC LIMIT $2 OFFSET $3',
+          [req.userId, limit, offset]
+        ),
+        query<{ total: string }>(
+          'SELECT COUNT(*)::text AS total FROM likes WHERE user_id = $1',
+          [req.userId]
+        ),
       ]);
       sendSuccess(res, {
-        likes: docs.map((d) => ({
-          trackId: d.trackId,
+        likes: docsRes.rows.map((d) => ({
+          trackId: d.track_id,
           snapshot: d.snapshot,
-          likedAt: d.likedAt.toISOString(),
+          likedAt: new Date(d.liked_at).toISOString(),
         })),
-        total,
+        total: Number(countRes.rows[0]?.total ?? 0),
         limit,
         offset,
       });
@@ -106,35 +125,44 @@ export function createLibraryRouter(): Router {
   router.put('/likes/:trackId', async (req: AuthenticatedRequest, res, next) => {
     try {
       const parsed = likeBodySchema.parse(req.body);
-      const trackId = req.params.trackId;
-      const existing = await LikeModel.findOne({ userId: req.userId, trackId });
-      if (!existing) {
-        const created = await LikeModel.create({
-          userId: req.userId,
-          trackId,
-          snapshot: parsed.snapshot,
-          likedAt: new Date(),
-        });
+      const trackId = Array.isArray(req.params.trackId)
+        ? req.params.trackId[0]
+        : req.params.trackId;
+
+      const existing = await query<LikeRow>(
+        'SELECT track_id, snapshot, liked_at FROM likes WHERE user_id = $1 AND track_id = $2',
+        [req.userId, trackId]
+      );
+
+      if (existing.rows.length === 0) {
+        const inserted = await query<LikeRow>(
+          `INSERT INTO likes (user_id, track_id, snapshot, liked_at)
+           VALUES ($1, $2, $3::jsonb, NOW())
+           RETURNING track_id, snapshot, liked_at`,
+          [req.userId, trackId, JSON.stringify(parsed.snapshot)]
+        );
         await recordTasteAction(req.userId!, {
           type: 'like',
           snapshot: parsed.snapshot,
         });
+        const row = inserted.rows[0];
         sendSuccess(res, {
           like: {
-            trackId: created.trackId,
-            snapshot: created.snapshot,
-            likedAt: created.likedAt.toISOString(),
+            trackId: row.track_id,
+            snapshot: row.snapshot,
+            likedAt: new Date(row.liked_at).toISOString(),
           },
           alreadyLiked: false,
         });
         return;
       }
 
+      const row = existing.rows[0];
       sendSuccess(res, {
         like: {
-          trackId: existing.trackId,
-          snapshot: existing.snapshot,
-          likedAt: existing.likedAt.toISOString(),
+          trackId: row.track_id,
+          snapshot: row.snapshot,
+          likedAt: new Date(row.liked_at).toISOString(),
         },
         alreadyLiked: true,
       });
@@ -145,17 +173,20 @@ export function createLibraryRouter(): Router {
 
   router.delete('/likes/:trackId', async (req: AuthenticatedRequest, res, next) => {
     try {
-      const deleted = await LikeModel.findOneAndDelete({
-        userId: req.userId,
-        trackId: req.params.trackId,
-      });
-      if (deleted) {
+      const trackId = Array.isArray(req.params.trackId)
+        ? req.params.trackId[0]
+        : req.params.trackId;
+      const deleted = await query<{ snapshot: TrackSnapshot }>(
+        'DELETE FROM likes WHERE user_id = $1 AND track_id = $2 RETURNING snapshot',
+        [req.userId, trackId]
+      );
+      if (deleted.rows[0]) {
         await recordTasteAction(req.userId!, {
           type: 'unlike',
-          snapshot: deleted.snapshot,
+          snapshot: deleted.rows[0].snapshot,
         });
       }
-      sendSuccess(res, { unliked: Boolean(deleted) });
+      sendSuccess(res, { unliked: deleted.rows.length > 0 });
     } catch (err) {
       next(err);
     }
@@ -164,27 +195,29 @@ export function createLibraryRouter(): Router {
   router.get('/history', async (req: AuthenticatedRequest, res, next) => {
     try {
       const { limit, offset } = paginationQuerySchema.parse(req.query);
-      const [docs, total] = await Promise.all([
-        HistoryModel.find({ userId: req.userId })
-          .sort({ playedAt: -1 })
-          .skip(offset)
-          .limit(limit)
-          .lean(),
-        HistoryModel.countDocuments({ userId: req.userId }),
+      const [docsRes, countRes] = await Promise.all([
+        query<HistoryRow>(
+          'SELECT * FROM history WHERE user_id = $1 ORDER BY played_at DESC LIMIT $2 OFFSET $3',
+          [req.userId, limit, offset]
+        ),
+        query<{ total: string }>(
+          'SELECT COUNT(*)::text AS total FROM history WHERE user_id = $1',
+          [req.userId]
+        ),
       ]);
       sendSuccess(res, {
-        history: docs.map((d) => ({
-          id: d._id.toString(),
-          trackId: d.trackId,
+        history: docsRes.rows.map((d) => ({
+          id: d.id,
+          trackId: d.track_id,
           snapshot: d.snapshot,
-          mood: d.mood,
-          playedAt: d.playedAt.toISOString(),
-          listenedSec: d.listenedSec,
-          listenedPct: d.listenedPct,
+          mood: d.mood ?? undefined,
+          playedAt: new Date(d.played_at).toISOString(),
+          listenedSec: d.listened_sec,
+          listenedPct: d.listened_pct,
           completed: d.completed,
           skipped: d.skipped,
         })),
-        total,
+        total: Number(countRes.rows[0]?.total ?? 0),
         limit,
         offset,
       });
@@ -200,22 +233,30 @@ export function createLibraryRouter(): Router {
       const isSkippedEarly =
         !isCompleted && (parsed.skipped || parsed.listenedSec < 20);
 
-      const entry = await HistoryModel.create({
-        userId: req.userId,
-        trackId: parsed.trackId,
-        snapshot: parsed.snapshot,
-        mood: parsed.mood,
-        listenedSec: parsed.listenedSec,
-        listenedPct: parsed.listenedPct,
-        completed: isCompleted,
-        skipped: isSkippedEarly,
-        playedAt: new Date(),
-      });
+      const id = crypto.randomUUID();
+      const inserted = await query<HistoryRow>(
+        `INSERT INTO history (
+           id, user_id, track_id, snapshot, mood, played_at,
+           listened_sec, listened_pct, completed, skipped
+         ) VALUES ($1, $2, $3, $4::jsonb, $5, NOW(), $6, $7, $8, $9)
+         RETURNING *`,
+        [
+          id,
+          req.userId,
+          parsed.trackId,
+          JSON.stringify(parsed.snapshot),
+          parsed.mood ?? null,
+          Math.round(parsed.listenedSec),
+          Math.round(parsed.listenedPct),
+          isCompleted,
+          isSkippedEarly,
+        ]
+      );
 
-      await TrackModel.findByIdAndUpdate(parsed.trackId, {
-        $inc: { playCount: 1 },
-        $set: { lastPlayedAt: new Date() },
-      });
+      await query(
+        'UPDATE tracks SET play_count = play_count + 1, last_played_at = NOW() WHERE id = $1',
+        [parsed.trackId]
+      );
 
       if (isCompleted) {
         await recordTasteAction(req.userId!, {
@@ -233,19 +274,20 @@ export function createLibraryRouter(): Router {
         });
       }
 
+      const row = inserted.rows[0];
       sendSuccess(
         res,
         {
           entry: {
-            id: entry._id.toString(),
-            trackId: entry.trackId,
-            snapshot: entry.snapshot,
-            mood: entry.mood,
-            playedAt: entry.playedAt.toISOString(),
-            listenedSec: entry.listenedSec,
-            listenedPct: entry.listenedPct,
-            completed: entry.completed,
-            skipped: entry.skipped,
+            id: row.id,
+            trackId: row.track_id,
+            snapshot: row.snapshot,
+            mood: row.mood ?? undefined,
+            playedAt: new Date(row.played_at).toISOString(),
+            listenedSec: row.listened_sec,
+            listenedPct: row.listened_pct,
+            completed: row.completed,
+            skipped: row.skipped,
           },
         },
         201
@@ -262,60 +304,80 @@ export function createLibraryRouter(): Router {
 
       let importedLikes = 0;
       for (const like of parsed.likes) {
-        const resUpsert = await LikeModel.updateOne(
-          { userId, trackId: like.trackId },
-          {
-            $setOnInsert: {
-              userId,
-              trackId: like.trackId,
-              snapshot: like.snapshot,
-              likedAt: like.likedAt ? new Date(like.likedAt) : new Date(),
-            },
-          },
-          { upsert: true }
+        const exists = await query(
+          'SELECT 1 FROM likes WHERE user_id = $1 AND track_id = $2',
+          [userId, like.trackId]
         );
-        if (resUpsert.upsertedCount > 0) importedLikes++;
+        if (exists.rows.length === 0) {
+          await query(
+            `INSERT INTO likes (user_id, track_id, snapshot, liked_at)
+             VALUES ($1, $2, $3::jsonb, $4)`,
+            [
+              userId,
+              like.trackId,
+              JSON.stringify(like.snapshot),
+              like.likedAt ? new Date(like.likedAt) : new Date(),
+            ]
+          );
+          importedLikes++;
+        }
       }
 
       let importedPlaylists = 0;
       for (const pl of parsed.playlists) {
-        const existing = await PlaylistModel.findOne({ userId, name: pl.name });
-        if (!existing) {
+        const existingRes = await query<{ id: string; tracks: PlaylistTrackItem[] }>(
+          'SELECT id, tracks FROM playlists WHERE user_id = $1 AND name = $2',
+          [userId, pl.name]
+        );
+        if (existingRes.rows.length === 0) {
           const seenTrackIds = new Set<string>();
-          const uniqueTracks = [];
+          const uniqueTracks: PlaylistTrackItem[] = [];
           for (const t of pl.tracks) {
             if (!seenTrackIds.has(t.trackId)) {
               seenTrackIds.add(t.trackId);
               uniqueTracks.push({
                 trackId: t.trackId,
                 snapshot: t.snapshot,
-                addedAt: t.addedAt ? new Date(t.addedAt) : new Date(),
+                addedAt: t.addedAt ?? new Date().toISOString(),
               });
             }
           }
-          await PlaylistModel.create({
-            userId,
-            name: pl.name,
-            description: pl.description,
-            isPublic: pl.isPublic,
-            tracks: uniqueTracks,
-          });
+          await query(
+            `INSERT INTO playlists (id, user_id, name, description, is_public, tracks)
+             VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
+            [
+              crypto.randomUUID(),
+              userId,
+              pl.name,
+              pl.description ?? null,
+              pl.isPublic,
+              JSON.stringify(uniqueTracks),
+            ]
+          );
           importedPlaylists++;
         } else {
-          const existingIds = new Set(existing.tracks.map((t) => t.trackId));
+          const existing = existingRes.rows[0];
+          const existingTracks = existing.tracks ?? [];
+          const existingIds = new Set(existingTracks.map((t) => t.trackId));
+          const merged = [...existingTracks];
           let changed = false;
           for (const t of pl.tracks) {
             if (!existingIds.has(t.trackId)) {
               existingIds.add(t.trackId);
-              existing.tracks.push({
+              merged.push({
                 trackId: t.trackId,
                 snapshot: t.snapshot,
-                addedAt: t.addedAt ? new Date(t.addedAt) : new Date(),
+                addedAt: t.addedAt ?? new Date().toISOString(),
               });
               changed = true;
             }
           }
-          if (changed) await existing.save();
+          if (changed) {
+            await query(
+              'UPDATE playlists SET tracks = $1::jsonb, updated_at = NOW() WHERE id = $2',
+              [JSON.stringify(merged), existing.id]
+            );
+          }
         }
       }
 
@@ -323,23 +385,29 @@ export function createLibraryRouter(): Router {
       if (parsed.history && parsed.history.length > 0) {
         for (const h of parsed.history) {
           const playedAt = h.playedAt ? new Date(h.playedAt) : new Date();
-          const exists = await HistoryModel.findOne({
-            userId,
-            trackId: h.trackId,
-            playedAt,
-          }).lean();
-          if (!exists) {
-            await HistoryModel.create({
-              userId,
-              trackId: h.trackId,
-              snapshot: h.snapshot,
-              mood: h.mood,
-              playedAt,
-              listenedSec: h.listenedSec,
-              listenedPct: h.listenedPct,
-              completed: h.completed,
-              skipped: h.skipped,
-            });
+          const exists = await query(
+            'SELECT id FROM history WHERE user_id = $1 AND track_id = $2 AND played_at = $3',
+            [userId, h.trackId, playedAt]
+          );
+          if (exists.rows.length === 0) {
+            await query(
+              `INSERT INTO history (
+                 id, user_id, track_id, snapshot, mood, played_at,
+                 listened_sec, listened_pct, completed, skipped
+               ) VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10)`,
+              [
+                crypto.randomUUID(),
+                userId,
+                h.trackId,
+                JSON.stringify(h.snapshot),
+                h.mood ?? null,
+                playedAt,
+                Math.round(h.listenedSec),
+                Math.round(h.listenedPct),
+                h.completed,
+                h.skipped,
+              ]
+            );
             importedHistory++;
           }
         }
@@ -358,37 +426,51 @@ export function createLibraryRouter(): Router {
   router.get('/library/export', async (req: AuthenticatedRequest, res, next) => {
     try {
       const userId = req.userId!;
-      const [likes, playlists, history] = await Promise.all([
-        LikeModel.find({ userId }).sort({ likedAt: -1 }).lean(),
-        PlaylistModel.find({ userId }).sort({ updatedAt: -1 }).lean(),
-        HistoryModel.find({ userId }).sort({ playedAt: -1 }).limit(200).lean(),
+      const [likesRes, playlistsRes, historyRes] = await Promise.all([
+        query<LikeRow>(
+          'SELECT track_id, snapshot, liked_at FROM likes WHERE user_id = $1 ORDER BY liked_at DESC',
+          [userId]
+        ),
+        query<{
+          name: string;
+          description: string | null;
+          is_public: boolean;
+          tracks: PlaylistTrackItem[];
+        }>(
+          'SELECT name, description, is_public, tracks FROM playlists WHERE user_id = $1 ORDER BY updated_at DESC',
+          [userId]
+        ),
+        query<HistoryRow>(
+          'SELECT * FROM history WHERE user_id = $1 ORDER BY played_at DESC LIMIT 200',
+          [userId]
+        ),
       ]);
 
       sendSuccess(res, {
         version: 1 as const,
         exportedAt: new Date().toISOString(),
-        likes: likes.map((l) => ({
-          trackId: l.trackId,
+        likes: likesRes.rows.map((l) => ({
+          trackId: l.track_id,
           snapshot: l.snapshot,
-          likedAt: l.likedAt.toISOString(),
+          likedAt: new Date(l.liked_at).toISOString(),
         })),
-        playlists: playlists.map((p) => ({
+        playlists: playlistsRes.rows.map((p) => ({
           name: p.name,
-          description: p.description,
-          isPublic: p.isPublic,
-          tracks: p.tracks.map((t) => ({
+          description: p.description ?? undefined,
+          isPublic: p.is_public,
+          tracks: (p.tracks ?? []).map((t) => ({
             trackId: t.trackId,
             snapshot: t.snapshot,
-            addedAt: t.addedAt instanceof Date ? t.addedAt.toISOString() : String(t.addedAt),
+            addedAt: t.addedAt,
           })),
         })),
-        history: history.map((h) => ({
-          trackId: h.trackId,
+        history: historyRes.rows.map((h) => ({
+          trackId: h.track_id,
           snapshot: h.snapshot,
-          mood: h.mood,
-          playedAt: h.playedAt.toISOString(),
-          listenedSec: h.listenedSec,
-          listenedPct: h.listenedPct,
+          mood: h.mood ?? undefined,
+          playedAt: new Date(h.played_at).toISOString(),
+          listenedSec: h.listened_sec,
+          listenedPct: h.listened_pct,
           completed: h.completed,
           skipped: h.skipped,
         })),

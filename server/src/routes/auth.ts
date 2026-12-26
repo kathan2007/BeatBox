@@ -1,7 +1,10 @@
+import crypto from 'node:crypto';
+import type { UserSettings } from '@beatbox/shared';
 import bcrypt from 'bcryptjs';
 import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
+import { query } from '../db/index.js';
 import {
   generateRefreshToken,
   getRefreshCookieOptions,
@@ -12,8 +15,6 @@ import {
   signAccessToken,
   type AuthenticatedRequest,
 } from '../middleware/auth.js';
-import { RefreshTokenModel } from '../models/RefreshToken.js';
-import { UserModel, type UserDocument } from '../models/User.js';
 import { AppError } from '../utils/errors.js';
 import { sendSuccess } from '../utils/response.js';
 
@@ -30,23 +31,34 @@ const loginSchema = z.object({
   password: z.string().min(1, 'Invalid email or password').max(128),
 });
 
-export function serializeUser(user: UserDocument) {
+export interface UserRow {
+  id: string;
+  email: string;
+  password_hash: string;
+  display_name: string;
+  settings: UserSettings;
+  onboarding_done: boolean;
+  created_at: Date;
+  updated_at: Date;
+}
+
+export function serializeUser(user: UserRow) {
   return {
-    id: user._id.toString(),
+    id: user.id,
     email: user.email,
-    displayName: user.displayName,
+    displayName: user.display_name,
     settings: user.settings,
-    onboardingDone: user.onboardingDone,
-    createdAt: user.createdAt.toISOString(),
+    onboardingDone: user.onboarding_done,
+    createdAt: new Date(user.created_at).toISOString(),
   };
 }
 
 async function issueSession(
-  user: UserDocument,
+  user: UserRow,
   userAgent: string
 ): Promise<{ accessToken: string; refreshToken: string }> {
   const accessToken = signAccessToken({
-    sub: user._id.toString(),
+    sub: user.id,
     email: user.email,
   });
   const refreshToken = generateRefreshToken();
@@ -54,12 +66,17 @@ async function issueSession(
     Date.now() + REFRESH_TOKEN_TTL_DAYS * 24 * 60 * 60 * 1000
   );
 
-  await RefreshTokenModel.create({
-    userId: user._id,
-    tokenHash: hashRefreshToken(refreshToken),
-    expiresAt,
-    userAgent: userAgent.slice(0, 200),
-  });
+  await query(
+    `INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at, user_agent)
+     VALUES ($1, $2, $3, $4, $5)`,
+    [
+      crypto.randomUUID(),
+      user.id,
+      hashRefreshToken(refreshToken),
+      expiresAt,
+      userAgent.slice(0, 200),
+    ]
+  );
 
   return { accessToken, refreshToken };
 }
@@ -90,17 +107,23 @@ export function createAuthRouter(): Router {
   router.post('/register', async (req, res, next) => {
     try {
       const parsed = registerSchema.parse(req.body);
-      const existing = await UserModel.findOne({ email: parsed.email }).lean();
-      if (existing) {
+      const existing = await query<{ id: string }>(
+        'SELECT id FROM users WHERE email = $1',
+        [parsed.email]
+      );
+      if (existing.rows.length > 0) {
         throw new AppError(409, 'EMAIL_IN_USE', 'An account with this email already exists');
       }
 
       const passwordHash = await bcrypt.hash(parsed.password, BCRYPT_COST);
-      const user = await UserModel.create({
-        email: parsed.email,
-        passwordHash,
-        displayName: parsed.displayName,
-      });
+      const userId = crypto.randomUUID();
+      const inserted = await query<UserRow>(
+        `INSERT INTO users (id, email, password_hash, display_name)
+         VALUES ($1, $2, $3, $4)
+         RETURNING *`,
+        [userId, parsed.email, passwordHash, parsed.displayName]
+      );
+      const user = inserted.rows[0];
 
       const { accessToken, refreshToken } = await issueSession(
         user,
@@ -117,12 +140,15 @@ export function createAuthRouter(): Router {
   router.post('/login', loginLimiter, async (req, res, next) => {
     try {
       const parsed = loginSchema.parse(req.body);
-      const user = await UserModel.findOne({ email: parsed.email });
+      const found = await query<UserRow>('SELECT * FROM users WHERE email = $1', [
+        parsed.email,
+      ]);
+      const user = found.rows[0];
       if (!user) {
         throw new AppError(401, 'INVALID_CREDENTIALS', 'Invalid email or password');
       }
 
-      const valid = await bcrypt.compare(parsed.password, user.passwordHash);
+      const valid = await bcrypt.compare(parsed.password, user.password_hash);
       if (!valid) {
         throw new AppError(401, 'INVALID_CREDENTIALS', 'Invalid email or password');
       }
@@ -147,13 +173,20 @@ export function createAuthRouter(): Router {
       }
 
       const tokenHash = hashRefreshToken(rawToken);
-      const stored = await RefreshTokenModel.findOneAndDelete({ tokenHash });
-      if (!stored || stored.expiresAt.getTime() < Date.now()) {
+      const deleted = await query<{ user_id: string; expires_at: Date }>(
+        'DELETE FROM refresh_tokens WHERE token_hash = $1 RETURNING user_id, expires_at',
+        [tokenHash]
+      );
+      const stored = deleted.rows[0];
+      if (!stored || new Date(stored.expires_at).getTime() < Date.now()) {
         res.clearCookie(REFRESH_COOKIE_NAME);
         throw new AppError(401, 'REFRESH_INVALID', 'Session expired. Please sign in again.');
       }
 
-      const user = await UserModel.findById(stored.userId);
+      const userRes = await query<UserRow>('SELECT * FROM users WHERE id = $1', [
+        stored.user_id,
+      ]);
+      const user = userRes.rows[0];
       if (!user) {
         res.clearCookie(REFRESH_COOKIE_NAME);
         throw new AppError(401, 'USER_NOT_FOUND', 'Account no longer exists');
@@ -175,7 +208,9 @@ export function createAuthRouter(): Router {
     try {
       const rawToken = req.cookies?.[REFRESH_COOKIE_NAME] as string | undefined;
       if (rawToken) {
-        await RefreshTokenModel.deleteOne({ tokenHash: hashRefreshToken(rawToken) });
+        await query('DELETE FROM refresh_tokens WHERE token_hash = $1', [
+          hashRefreshToken(rawToken),
+        ]);
       }
       res.clearCookie(REFRESH_COOKIE_NAME);
       sendSuccess(res, { ok: true });
@@ -186,7 +221,7 @@ export function createAuthRouter(): Router {
 
   router.post('/logout-all', requireAuth, async (req: AuthenticatedRequest, res, next) => {
     try {
-      await RefreshTokenModel.deleteMany({ userId: req.userId });
+      await query('DELETE FROM refresh_tokens WHERE user_id = $1', [req.userId]);
       res.clearCookie(REFRESH_COOKIE_NAME);
       sendSuccess(res, { ok: true });
     } catch (err) {
